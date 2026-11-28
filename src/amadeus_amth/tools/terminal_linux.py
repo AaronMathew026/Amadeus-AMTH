@@ -334,7 +334,7 @@ def check_command(command: str, level: AccessLevel | None = None) -> None:
         if reason is not None:
             raise TerminalError(
                 f"refused at {level.name} access: this command {reason}. Ask "
-                f"Aaron to run it, or to raise ACCESS_LEVEL."
+                f"the user to run it, or to raise ACCESS_LEVEL."
             )
 
     if level is not AccessLevel.RESTRICTED:

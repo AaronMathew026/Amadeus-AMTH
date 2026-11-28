@@ -1,108 +1,71 @@
-import ollama
-import requests
-from fastapi import FastAPI
-from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
 import asyncio
 import contextlib
 import json
+import os
 import re
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
-import uvicorn
+
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import emotion, gen_voice, outreach, skills, uploads
 from .agent import (
     MAX_ITERATIONS_LIMIT,
     MIN_ITERATIONS,
     Amadeus,
     DEFAULT_HOUSEKEEPING_PROMPT,
 )
-from . import emotion, gen_voice, uploads
+from .chat_log import HOUSEKEEPING_MARK, append_log, read_log, today_log
+from .heartbeat import ROUTINES
+from .memory import core_memory
 from .models import (
     ChatModeRequest,
     ChatRequest,
+    HeartbeatAnswerRequest,
+    HeartbeatRequest,
     HousekeepingPromptRequest,
     MaxIterationsRequest,
 )
+from .tools import calendar_tool, web_tool
 from .tools.workspace_tool import WORKSPACE_ROOT
 
 WEB_DIR = Path(__file__).parent / "web"
-CHAT_LOG_DIR = WORKSPACE_ROOT / "chat_logs"
 VOICE_PATH = WORKSPACE_ROOT.parent / "voice" / "output.mp3"
 
-# Each turn starts with "[HH:MM] User: " or "[HH:MM] Amadeus: "; any line that
-# doesn't is a continuation of a multi-line message.
-HOUSEKEEPING_MARK = "(housekeeping beat)"
-TURN_HEADER = re.compile(r"^\[(\d{2}:\d{2})\] (User|Amadeus): ?(.*)$")
+# How often an idle /events stream sends a comment line. It keeps proxies
+# from closing a quiet connection, and lets the server notice a client that
+# vanished without saying goodbye.
+KEEPALIVE_SECONDS = 25
 
 
-def today_log() -> Path:
-    """Path to today's chat log, created if it doesn't exist yet. Resolved on
-    every call so a server left running past midnight rolls over to a new file."""
-    CHAT_LOG_DIR.mkdir(parents=True, exist_ok=True)
-    path = CHAT_LOG_DIR / f"{datetime.now():%Y-%m-%d}.txt"
-    path.touch(exist_ok=True)
-    return path
+def sse(event: dict) -> str:
+    """One Server-Sent Event carrying `event` as JSON."""
+    return f"data: {json.dumps(event)}\n\n"
 
 
-def append_log(speaker: str, text: str):
-    with open(today_log(), "a", encoding="utf-8") as f:
-        f.write(f"[{datetime.now():%H:%M}] {speaker}: {text}\n")
-
-
-def read_log() -> list[dict]:
-    turns = []
-    with open(today_log(), "r", encoding="utf-8", errors="replace") as f:
-        for line in f.read().splitlines():
-            header = TURN_HEADER.match(line)
-            if header:
-                time, speaker, text = header.groups()
-                turns.append({"role": "user" if speaker == "User" else "bot", "time": time, "text": text})
-            elif turns:
-                turns[-1]["text"] += "\n" + line
-    # Heartbeat sweeps stay in the log file but never reach the chat UI.
-    return [t for t in turns if HOUSEKEEPING_MARK not in t["text"]]
-
-async def heartbeat(agent: Amadeus):
-    while True:
-        try:
-            await asyncio.sleep(3600) # Wake up every 3600 seconds (hourly beat) - set this up as a configurable parameter later
-            print("Heartbeat: Performing housekeeping tasks...")
-            # Heartbeats never pass through the /chat endpoint, so without an
-            # explicit append_log their turns vanish from the chat log (the
-            # missing 08:29 sweep entry of 2026-09-15). Log the reply, marked
-            # so it is never mistaken for a user-facing answer.
-            # Read per beat, not once at startup: an edit from the settings
-            # panel takes effect on the next sweep. Always the full agent,
-            # whatever the panel's chat mode: the sweep files what it finds in
-            # long-term memory, and the terminal mode has no tool for that.
-            reply = await agent.chat(agent.housekeeping_prompt, speak=False, mode="full")
-            append_log("Amadeus", f"{HOUSEKEEPING_MARK} {reply}")
-
-
-            # await is used to ensure we dont block the event loop
-            # Fill this in later
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            print(f"Heartbeat error: {e}")
-
+# A proxy in front (nginx and friends) buffers responses by default, which
+# would hold every event back until the stream ended.
+SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     ### Startup Tasks ###
-     today_log()
-     app.state.agent = Amadeus()
-     task = asyncio.create_task(heartbeat(app.state.agent))
-     yield # Signal that the application has started
+    today_log()
+    app.state.agent = Amadeus()
+    # The heartbeat loop: beats, routines and sleep-time consolidation
+    # (heartbeat.py).
+    task = asyncio.create_task(app.state.agent.heartbeat.run(app.state.agent))
+    yield  # Signal that the application has started
 
-     #### Shutdown Tasks ###
-     task.cancel()
-     with contextlib.suppress(asyncio.CancelledError):
-         await task
+    #### Shutdown Tasks ###
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
 
 
 app = FastAPI(lifespan=lifespan)
@@ -153,12 +116,14 @@ _streaming = set()
 
 @app.post("/chat/stream")
 async def chat_stream(request: ChatRequest):
-    """/chat as it happens, as newline-delimited JSON — one event per line:
+    """/chat as it happens, as Server-Sent Events: one `data: {json}` event
+    per change.
 
     {"type": "delta", "text"}       more of the reply being written
     {"type": "replace", "text"}     the reply so far, rewritten from scratch
     {"type": "tools", "names"}      that turn ended in tool calls, now running;
                                     its text was not the reply
+    {"type": "status", "text"}      what a pipeline mode (DeepThink) is doing
     {"type": "done", "response", "audio"}   the finished reply, as /chat returns it
     {"type": "error", "message"}    the exchange failed
     """
@@ -177,20 +142,44 @@ async def chat_stream(request: ChatRequest):
     _streaming.add(task)
     task.add_done_callback(_streaming.discard)
 
-    async def lines():
+    async def stream():
         while True:
             event = await events.get()
-            yield json.dumps(event) + "\n"
+            yield sse(event)
             if event["type"] in ("done", "error"):
                 return
 
-    # A proxy in front (nginx and friends) buffers responses by default,
-    # which would hold every line back until the reply was finished.
-    return StreamingResponse(
-        lines(),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return StreamingResponse(stream(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@app.get("/events")
+async def event_stream():
+    """Everything the server says without being asked, as Server-Sent Events:
+
+    {"type": "message", "text", "time"}   Amadeus reaching out (outreach.py)
+    {"type": "settings"}                  a setting changed, e.g. the agent
+                                          re-paced its heartbeat
+    {"type": "heartbeat"}                 a beat finished
+
+    While at least one client is connected, a proactive message is shown
+    here instead of being pushed to the phone.
+    """
+    queue = outreach.subscribe()
+
+    async def stream():
+        try:
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), KEEPALIVE_SECONDS)
+                except TimeoutError:
+                    yield ": keep-alive\n\n"
+                    continue
+                yield sse(event)
+        finally:
+            # Runs when the client goes away and the response is cancelled.
+            outreach.unsubscribe(queue)
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 class ReplayRequest(BaseModel):
@@ -254,14 +243,21 @@ def settings_payload() -> dict:
         "chat_mode": agent.chat_mode,
         # What each mode runs, so the panel can name the models.
         "chat_modes": {
-            name: {"label": mode.label, "model": mode.model, "tools": len(mode.schemas)}
+            name: {
+                "label": mode.label,
+                "model": mode.model,
+                "tools": len(mode.schemas),
+                "rounds": mode.rounds,
+            }
             for name, mode in agent.modes.items()
         },
+        "heartbeat": agent.heartbeat.snapshot(),
     }
 
 
 # Settings live in memory on the agent, so they last as long as the process and
-# go back to the .env defaults on restart.
+# go back to the .env defaults on restart. The heartbeat's are the exception:
+# they are saved (see heartbeat.py), since the agent changes them itself.
 @app.get("/settings")
 def get_settings():
     return settings_payload()
@@ -290,13 +286,97 @@ def set_chat_mode(request: ChatModeRequest):
     app.state.agent.change_chat_mode(request.mode)
     return settings_payload()
 
+
+@app.post("/settings/heartbeat")
+def set_heartbeat(request: HeartbeatRequest):
+    heartbeat = app.state.agent.heartbeat
+    if request.agent_can_adjust is not None:
+        heartbeat.set_agent_can_adjust(request.agent_can_adjust)
+    if request.interval_minutes is not None and request.interval_minutes != heartbeat.interval:
+        heartbeat.set_interval(request.interval_minutes)
+    return settings_payload()
+
+
+@app.post("/settings/heartbeat/request")
+def answer_heartbeat_request(request: HeartbeatAnswerRequest):
+    """Apply or dismiss the change the agent asked for."""
+    app.state.agent.heartbeat.answer_request(request.apply)
+    return settings_payload()
+
+
+# Routines started by hand, held so the event loop's weak reference to the
+# task isn't the only one.
+_manual_runs = set()
+
+
+@app.post("/heartbeat/run/{name}")
+def run_now(name: str):
+    """Run a beat or a routine now, from the dashboard. A routine run by
+    hand counts as today's run."""
+    agent = app.state.agent
+    if name == "beat":
+        agent.heartbeat.wake_in(0, "run by hand from the dashboard")
+        return {"started": name}
+    routine = next((r for r in ROUTINES if r.name == name), None)
+    if routine is None:
+        raise HTTPException(404, f"no routine named '{name}'")
+    task = asyncio.create_task(agent.heartbeat.run_routine(agent, routine))
+    _manual_runs.add(task)
+    task.add_done_callback(_manual_runs.discard)
+    return {"started": name}
+
+
+@app.get("/dashboard/data")
+def dashboard_data():
+    """Everything the dashboard page shows, in one request."""
+    agent = app.state.agent
+    turns = read_log(include_housekeeping=True)
+    return {
+        "heartbeat": agent.heartbeat.snapshot(),
+        "chat_mode": agent.chat_mode,
+        "today": {
+            "user_messages": sum(t["role"] == "user" for t in turns),
+            "replies": sum(t["role"] == "bot" and not t["proactive"] for t in turns),
+            # Newest first, so the page doesn't have to reverse them.
+            "reached_out": [t for t in reversed(turns) if t["proactive"]],
+            "beats": [
+                {"time": t["time"], "text": t["text"].removeprefix(HOUSEKEEPING_MARK).strip()}
+                for t in reversed(turns)
+                if t["text"].startswith(HOUSEKEEPING_MARK)
+            ],
+        },
+        "memory": {
+            "long_term_count": agent.lt_mem.count(),
+            "core": core_memory.read(),
+            "core_limit": core_memory.CORE_MEMORY_LIMIT,
+        },
+        "skills": skills.list_skills(),
+        "connections": {
+            "web search (SearXNG)": bool(web_tool.SEARXNG_URL),
+            "calendar (gog)": Path(calendar_tool.GOG).is_file(),
+            "phone push (ntfy)": bool(os.getenv("TOPIC_URL")),
+            "web clients listening": outreach.listening(),
+        },
+    }
+
 @app.get("/history")
 def history():
     """Today's conversation only, as structured turns for the web UI."""
     return {"turns": read_log()}
 
 
+class RevalidatingStaticFiles(StaticFiles):
+    """Static files the browser must revalidate on every load. Without this a
+    browser (or the installed PWA) keeps serving a stale app.js from its
+    heuristic cache after an update, which looks like the fix never landed."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 # Mounted last on purpose: a mount at "/" swallows every path that no route
 # above it already claimed, so /chat and /health have to be declared first.
 # html=True makes "/" serve web/index.html, which is the chat UI.
-app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
+app.mount("/", RevalidatingStaticFiles(directory=WEB_DIR, html=True), name="web")

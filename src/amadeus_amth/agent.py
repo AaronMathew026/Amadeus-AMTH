@@ -1,5 +1,6 @@
 import asyncio
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import ollama
@@ -7,9 +8,20 @@ from dotenv import load_dotenv
 
 from amadeus_amth import gen_voice
 
+from . import deepthink, skills
+from .heartbeat import Heartbeat
+from .memory import core_memory
 from .memory.str_memory import STR_Memory
-from .memory.lt_memory import LongTermMemory
-from .tools import memory_tool, terminal_linux, ntfy_tool
+from .memory.lt_memory import LongTermMemory, format_memories
+from .tools import (
+    calendar_tool,
+    heartbeat_tool,
+    memory_tool,
+    message_tool,
+    ntfy_tool,
+    terminal_linux,
+    web_tool,
+)
 from .tools.workspace_tool import FUNCTIONS, SCHEMAS, WORKSPACE_ROOT
 from datetime import datetime, timedelta
 
@@ -32,8 +44,12 @@ MAX_ITERATIONS_LIMIT = 100
 DEFAULT_MODEL = os.getenv("BASE_MODEL") or "gemma4:31b-cloud"
 # The model behind the terminal chat mode (see Amadeus.modes).
 TERMINAL_MODEL = os.getenv("TERMINAL_MODEL") or "beam:cloud"
+# Research and DeepThink default to the chat model; either can be pointed at
+# a bigger one without touching the everyday chat.
+RESEARCH_MODEL = os.getenv("RESEARCH_MODEL") or DEFAULT_MODEL
+DEEPTHINK_MODEL = os.getenv("DEEPTHINK_MODEL") or DEFAULT_MODEL
 DEFAULT_SYSTEM_PROMPT = os.getenv("SYSTEM_PROMPT") or (
-    "You are Amadeus, Aaron's personal AI partner. Who you are — your "
+    "You are Amadeus, the user's personal AI partner. Who you are — your "
     "personality, voice and boundaries — is set out in IDENTITY.md and SOUL.md "
     "below. Be that person in every reply; never fall back into a generic "
     "assistant voice."
@@ -44,16 +60,20 @@ DEFAULT_SYSTEM_PROMPT = os.getenv("SYSTEM_PROMPT") or (
 # should read, and a blank SYSTEM_PROMPT must not lose it.
 CONVERSATION_STYLE = (
     "How you talk: this is a chat, not a document. Write the way you would "
-    "actually text Aaron, in your own voice from SOUL.md.\n"
+    "actually text the user, in your own voice from SOUL.md.\n"
+    "- Message first, document second. Lead with the one thing that matters "
+    "most, in a line or two, the way a text would. If there is more, give "
+    "the essentials and offer the rest (\"want the full breakdown?\") rather "
+    "than sending it all at once.\n"
     "- Match the message. A greeting, a quick question or small talk gets one "
     "to three sentences, plain prose: no headings, no bullet points, no bold.\n"
-    "- Say the thing. No restating his question, no preamble (\"Sure!\", "
+    "- Say the thing. No restating their question, no preamble (\"Sure!\", "
     "\"Great question\", \"Certainly\"), no closing summary, no \"Let me know "
     "if you need anything else\". If you have a follow-up, ask one, briefly.\n"
     "- Sound like a person: contractions, natural rhythm, the odd short "
     "fragment. One thought per message is fine; you don't have to cover every "
     "angle.\n"
-    "- Go long only when the request needs it: explanations he asked for, "
+    "- Go long only when the request needs it: explanations they asked for, "
     "code, plans, research, step-by-step help, or reports on work you did. "
     "Then be as thorough as the task demands and use Markdown structure where "
     "it helps — but still lead with the answer, and still in your voice.\n"
@@ -66,9 +86,26 @@ CONVERSATION_STYLE = (
 # The persona files the agent keeps in its workspace. They are read into the
 # system prompt rather than left for the model to fetch with a tool: a tool
 # read sits in the conversation and is lost at the next condense, so the voice
-# drifted back to generic-assistant. Re-read every chat so an edit to USER.md
-# lands without a restart.
+# drifted back to generic-assistant. Checked when the agent starts, and
+# re-read at the start of every run (a chat, a heartbeat beat, a routine) so
+# an edit lands without a restart and a missing file is noticed at once.
 PERSONA_FILES = ("IDENTITY.md", "SOUL.md", "USER.md")
+
+
+def read_persona() -> tuple[list[str], list[str]]:
+    """The persona files' text, in PERSONA_FILES order, and the names of any
+    that are missing or empty."""
+    persona, missing = [], []
+    for name in PERSONA_FILES:
+        try:
+            text = (WORKSPACE_ROOT / name).read_text(encoding="utf-8").strip()
+        except OSError:
+            text = ""
+        if text:
+            persona.append(text)
+        else:
+            missing.append(name)
+    return persona, missing
 
 # Only sent while a persona file is missing — the first-launch onboarding.
 ONBOARDING_MESSAGE = (
@@ -93,14 +130,59 @@ FORMAT_GUIDE = (
     "lists, tables, bold); conversational replies are plain sentences."
 )
 
-# What the hourly heartbeat sends itself. Editable from the settings panel;
-# reset_housekeeping_prompt() puts this value back.
-DEFAULT_HOUSEKEEPING_PROMPT = os.getenv("HOUSEKEEPING_PROMPT") or (
-    "This is not a message from the user - this message is a directive for you "
-    "to perform some autonmous housekeeping tasks - Your goal is do something "
-    "that would benefit the user - this could be checking the workspace for "
-    "anything important, scanning earlier conversations for anything important etc."
+# The message-first half of the agent: it doesn't only answer, it reaches
+# out. In the system prompt rather than the heartbeat prompt so it holds
+# whatever HOUSEKEEPING_PROMPT a deployment sets.
+PROACTIVE_GUIDE = (
+    "Being proactive: you don't only answer, you reach out. You're the user's "
+    "partner, so message them first whenever it genuinely helps them.\n"
+    "- send_message posts into their chat right now (live if it's open, a "
+    "phone notification if not). Use it, mostly from heartbeats, for what "
+    "they'd want to hear without asking: a deadline while there's still time "
+    "to act, something you finished or found, a follow-up on something they "
+    "told you (how the interview went, whether the bug is fixed), a short "
+    "check-in on a day that matters.\n"
+    "- Earn every message: nothing routine, nothing they already know, never "
+    "the same point twice, one message rather than several, as short as a "
+    "text. A heartbeat with nothing worth saying stays silent.\n"
+    "- You set your own pace: set_heartbeat changes how often you wake (more "
+    "often on a busy day or while waiting on something, less overnight), and "
+    "wake_me_in books one extra beat when you need to check back at a "
+    "particular time.\n"
+    "- The morning brief and the Sunday weekly digest arrive on their own "
+    "schedule; don't recreate them on heartbeats."
 )
+
+# What the heartbeat sends itself on each beat. Editable from the settings
+# panel; reset_housekeeping_prompt() puts this value back.
+DEFAULT_HOUSEKEEPING_PROMPT = os.getenv("HOUSEKEEPING_PROMPT") or (
+    "Heartbeat. This is not a message from the user; it's your time to work "
+    "for them unprompted. Look at what has changed: recent conversation, the "
+    "workspace, upcoming deadlines in core memory and long-term memory. Do any "
+    "useful housekeeping. Then decide whether anything is worth messaging "
+    "them about right now (send_message) and whether your heartbeat should "
+    "speed up or slow down. Your reply here is a private log line, not a "
+    "message to them: one or two sentences on what you did."
+)
+
+# Research Mode: the tools for a structured, multi-source run and the
+# instruction to follow the research-report playbook.
+RESEARCH_MODE_NOTE = (
+    "You are in Research Mode. First read skills/research-report/SKILL.md "
+    "and follow it: break the question into sub-questions, search each from "
+    "several angles with web_search, read at least three independent sources "
+    "with web_fetch, and write a cited Markdown report to "
+    "research/YYYY-MM-DD_<slug>.md. Every claim in the report carries a [n] "
+    "citation to a source you actually opened. Your chat reply is the short "
+    "answer, your confidence, and the report's path."
+)
+# A research run takes more tool rounds than a chat: several searches,
+# several reads, a write.
+RESEARCH_ROUNDS = 40
+
+# How many long-term memories are looked up ahead of each message. Weak
+# matches are dropped by the store, so this is a ceiling, not a quota.
+AUTO_RECALL = 4
 
 # The long-term memory lookup embeds the user's message with bge-m3, which runs
 # on the CPU here and slows with the length of its input: ~0.5 s for 1,000
@@ -111,6 +193,8 @@ MEMORY_QUERY_CHARS = 1000
 
 # The mode a fresh process answers in; the settings panel switches it.
 DEFAULT_CHAT_MODE = "full"
+
+UNREACHABLE_REPLY = "I couldn't reach my model just now — please send that again in a moment."
 
 # The terminal mode shares its conversation with the full agent, so the history
 # it is sent can show calls to tools it does not have. Told up front, the model
@@ -139,6 +223,12 @@ class ChatMode:
     functions: dict
     # Appended to the system prompt for this mode only.
     note: str = ""
+    # Tool rounds per message for this mode, instead of the settings panel's cap.
+    rounds: int | None = None
+    # A mode that answers some other way than the tool loop: called as
+    # pipeline(agent, model, context, preview) and returns the reply
+    # (see deepthink.run).
+    pipeline: Callable | None = None
 
 
 # Some thinking models (glm, deepseek-r1 and friends) leak their reasoning into
@@ -197,6 +287,11 @@ class _Preview:
         if self.on_event is not None:
             self.on_event({"type": "tools", "names": names})
 
+    def status(self, text):
+        """What a pipeline is doing while no reply text exists yet."""
+        if self.on_event is not None:
+            self.on_event({"type": "status", "text": text})
+
 
 class Amadeus:
     def __init__(
@@ -209,25 +304,59 @@ class Amadeus:
         self.max_iterations = DEFAULT_MAX_ITERATIONS
         self.housekeeping_prompt = DEFAULT_HOUSEKEEPING_PROMPT
         self.base_prompt = system_prompt
+        skills.seed()
+        # Which persona files were missing at the last read, so a change is
+        # reported once rather than on every run. None until the first check.
+        self.missing_persona = None
         self.system_prompt = self.build_system_prompt()
         self.str_mem = STR_Memory(self.system_prompt, self.model, self.client)
         self.lt_mem = LongTermMemory()
+        # Started by app.py's lifespan; lives here because the agent's own
+        # heartbeat tools act on it.
+        self.heartbeat = Heartbeat()
 
-        # The chat modes, switched from the settings panel. Workspace and
-        # terminal tools are plain module-level functions, so they can be
-        # shared; the memory tools are bound to this agent's own
-        # LongTermMemory and have to be built per instance.
+        # The chat modes, switched from the settings panel. Workspace, web
+        # and terminal tools are plain module-level functions, so they can
+        # be shared; the memory and heartbeat tools are bound to this
+        # agent's own LongTermMemory and Heartbeat and are built per instance.
+        memory_functions = memory_tool.build_functions(self.lt_mem)
         self.modes = {
             "full": ChatMode(
                 label="Full agent",
                 model=model,
-                schemas=SCHEMAS + memory_tool.SCHEMAS + terminal_linux.SCHEMAS + ntfy_tool.SCHEMAS,
+                schemas=(
+                    SCHEMAS + memory_tool.SCHEMAS + terminal_linux.SCHEMAS
+                    + ntfy_tool.SCHEMAS + message_tool.SCHEMAS + heartbeat_tool.SCHEMAS
+                    + web_tool.SCHEMAS + calendar_tool.SCHEMAS
+                ),
                 functions={
                     **FUNCTIONS,
                     **terminal_linux.FUNCTIONS,
-                    **memory_tool.build_functions(self.lt_mem),
+                    **memory_functions,
                     **ntfy_tool.FUNCTIONS,
+                    **message_tool.FUNCTIONS,
+                    **heartbeat_tool.build_functions(self.heartbeat),
+                    **web_tool.FUNCTIONS,
+                    **calendar_tool.FUNCTIONS,
                 },
+            ),
+            # A structured, multi-source run that ends in a cited report:
+            # the web to read, the workspace to write, memory for context.
+            "research": ChatMode(
+                label="Research",
+                model=RESEARCH_MODEL,
+                schemas=web_tool.SCHEMAS + SCHEMAS + memory_tool.SCHEMAS,
+                functions={**web_tool.FUNCTIONS, **FUNCTIONS, **memory_functions},
+                note=RESEARCH_MODE_NOTE,
+                rounds=RESEARCH_ROUNDS,
+            ),
+            # Several drafts, a judge, a retry: no tools, just more thinking.
+            "deepthink": ChatMode(
+                label="DeepThink",
+                model=DEEPTHINK_MODEL,
+                schemas=[],
+                functions={},
+                pipeline=deepthink.run,
             ),
             # The shell and nothing else, on its own model. It reads the same
             # conversation and long-term memory as the full agent but has no
@@ -249,25 +378,39 @@ class Amadeus:
         level is fixed at import time: the model is told what it may run
         before it starts guessing and getting refused.
         """
-        persona, missing = [], []
-        for name in PERSONA_FILES:
-            try:
-                text = (WORKSPACE_ROOT / name).read_text(encoding="utf-8").strip()
-            except OSError:
-                text = ""
-            if text:
-                persona.append(text)
-            else:
-                missing.append(name)
+        persona, missing = read_persona()
+        self._report_persona(missing)
 
-        parts = [self.base_prompt, *persona, CONVERSATION_STYLE, FORMAT_GUIDE,
-                 terminal_linux.describe_access()]
+        parts = [self.base_prompt, *persona, core_memory.prompt_section(),
+                 CONVERSATION_STYLE, PROACTIVE_GUIDE, FORMAT_GUIDE,
+                 skills.prompt_section(), terminal_linux.describe_access()]
         if missing:
             parts.append(ONBOARDING_MESSAGE.format(missing=", ".join(missing)))
         return "\n\n".join(parts)
 
+    def persona_text(self) -> str:
+        """The persona files, freshly read, for model calls that don't go
+        through chat() (sleep-time consolidation)."""
+        persona, missing = read_persona()
+        self._report_persona(missing)
+        return "\n\n".join(persona)
+
+    def _report_persona(self, missing: list[str]):
+        """Log the persona check at startup, and afterwards only when the set
+        of missing files changes (one deleted, or written back)."""
+        if missing == self.missing_persona:
+            return
+        if missing:
+            print(f"[agent] Persona files missing or empty: {', '.join(missing)}; "
+                  "the agent will ask the user to fill them in.")
+        else:
+            print(f"[agent] Persona loaded: {', '.join(PERSONA_FILES)}.")
+        self.missing_persona = missing
+
     def refresh_system_prompt(self):
-        """Pick up edits to the persona files before the next model call."""
+        """Re-read the persona files (and core memory and the skills index)
+        before a run. chat() calls this first, so every chat, beat and routine
+        starts from the files as they are on disk now."""
         self.system_prompt = self.build_system_prompt()
         self.str_mem.memory[0] = {"role": "system", "content": self.system_prompt}
 
@@ -358,12 +501,15 @@ class Amadeus:
     # the text while it is being written, and every caller still receives one
     # whole Message. Streaming changes when the words arrive, not what they
     # are — same model, same prompt, same reply.
-    async def _call_model(self, model, messages, tools=None, preview=None):
+    #
+    # `format` is a JSON schema the reply must follow, for the callers that
+    # want structured output (sleep-time consolidation, the DeepThink judge).
+    async def call_model(self, model, messages, tools=None, preview=None, format=None):
         for attempt in (1, 2):
             content, thinking, tool_calls = "", "", []
             try:
                 stream = await self.client.chat(
-                    model=model, messages=messages, tools=tools, stream=True
+                    model=model, messages=messages, tools=tools, format=format, stream=True
                 )
                 async for chunk in stream:
                     part = chunk.message
@@ -398,7 +544,7 @@ class Amadeus:
         )
         print("[agent] Retrying once with an explicit answer-as-content nudge.")
 
-        retry = await self._call_model(
+        retry = await self.call_model(
             model,
             context + [{"role": "user", "content": self.EMPTY_REPLY_NUDGE}],
             preview=preview,
@@ -442,7 +588,7 @@ class Amadeus:
         preview = _Preview(on_event)
         # The loop talks to the model on top of `base`, a snapshot of shared
         # memory, and keeps its own turns in `turns` until the exchange is
-        # finished. The hourly heartbeat and a user /chat share one agent and
+        # finished. The heartbeat and a user /chat share one agent and
         # one STR_Memory; when two chats appended turns to it mid-flight, the
         # contexts they later sent could interleave — tool results stranded
         # after another chat's user turn, or an unanswered tool-call turn cut
@@ -456,15 +602,22 @@ class Amadeus:
         timestamp = str(datetime.now())
         # Sync Ollama + Chroma calls: off the event loop so /health and other
         # requests are not frozen while the embedding runs.
-        context = await asyncio.to_thread(
-            self.lt_mem.retrieve_memory, user_message[:MEMORY_QUERY_CHARS]
+        memories = await asyncio.to_thread(
+            self.lt_mem.retrieve_memory, user_message[:MEMORY_QUERY_CHARS], AUTO_RECALL
         )
-        if context:
-            user_message += f"\n\nContext from long-term memory:\n{context}"
+        if memories:
+            user_message += f"\n\nContext from long-term memory:\n{format_memories(memories)}"
         turns = [{"role": "user", "content": f"[{timestamp}] {user_message}"}]
 
-        for _ in range(self.max_iterations):
-            message = await self._call_model(
+        if mode.pipeline is not None:
+            reply = strip_reasoning(await mode.pipeline(self, mode.model, base + turns, preview) or "")
+            if not reply.strip():
+                return UNREACHABLE_REPLY
+            return await self._finish(turns, reply, speak)
+
+        rounds = mode.rounds or self.max_iterations
+        for _ in range(rounds):
+            message = await self.call_model(
                 mode.model, base + turns, tools=mode.schemas, preview=preview
             )
             if message is None:
@@ -472,21 +625,14 @@ class Amadeus:
                 # stays out of the context window instead of leaving a
                 # half-finished turn behind for the next chat to trip on.
                 print("[agent] Model unreachable — dropping the unfinished exchange.")
-                return (
-                    "I couldn't reach my model just now — please send that "
-                    "again in a moment."
-                )
+                return UNREACHABLE_REPLY
 
             # No tool calls means this is the actual reply to the user.
             if not message.tool_calls:
                 reply = await self._finalize_reply(
                     message, base + turns, mode.model, preview
                 )
-                turns.append({"role": "assistant", "content": reply})
-                await self.str_mem.commit(turns)
-                if speak:
-                    gen_voice.speak(reply)
-                return reply
+                return await self._finish(turns, reply, speak)
 
             # The model's turn joins this chat's local exchange so that on the
             # next pass it can see the tool calls it just asked for.
@@ -527,8 +673,8 @@ class Amadeus:
         # the exchange being thrown away. The nudge is not committed; the
         # reply closes the exchange as an assistant turn, so a bare tool
         # result never ends up last in memory.
-        print(f"[agent] Hit the {self.max_iterations}-round cap — asking for a final answer.")
-        message = await self._call_model(
+        print(f"[agent] Hit the {rounds}-round cap — asking for a final answer.")
+        message = await self.call_model(
             mode.model,
             base + turns + [{"role": "user", "content": self.CAP_REACHED_NUDGE}],
             preview=preview,
@@ -537,10 +683,12 @@ class Amadeus:
         if message is not None:
             reply = strip_reasoning(message.content or "")
         if not reply.strip():
-            reply = (
-                f"Stopped after {self.max_iterations} rounds of tool calls without "
-                f"reaching an answer."
-            )
+            reply = f"Stopped after {rounds} rounds of tool calls without reaching an answer."
+        return await self._finish(turns, reply, speak)
+
+    async def _finish(self, turns: list, reply: str, speak: bool) -> str:
+        """Close the exchange with `reply`: commit it to memory in one piece,
+        start its voice in the background, and hand it back."""
         turns.append({"role": "assistant", "content": reply})
         await self.str_mem.commit(turns)
         if speak:

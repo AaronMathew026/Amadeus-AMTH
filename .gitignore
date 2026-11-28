@@ -46,6 +46,7 @@ voice/*
 # Editors / IDEs
 .vscode/
 .idea/
+.claude/settings.local.json
 *.swp
 *~
 
@@ -62,7 +63,9 @@ desktop.ini
 # Local dev client
 chat.html
 
-# Agent workspace (runtime content, not source)
+# Agent workspace (runtime content, not source): persona files, chat logs,
+# CORE_MEMORY.md, state/heartbeat.json, skills/ (seeded from
+# src/amadeus_amth/seed_skills), research reports.
 workspace/*
 !workspace/.gitkeep
 
