@@ -34,8 +34,10 @@ src/amadeus_amth/
                           runtime, not source)
   tools/workspace_tool.py file tools (incl. grep_files), confined to the
                           workspace root
-  tools/terminal_linux.py shell tools: one-shot commands and persistent pty
+  tools/terminal_linux.py shell tools: one-shot commands and persistent
                           sessions, gated by ACCESS_LEVEL
+  tools/tmux.py           the sessions as tmux sessions, when tmux is
+                          installed (tmux_bashrc.sh is their rcfile)
   tools/memory_tool.py    save_memory / retrieve_memory
   tools/message_tool.py   send_message — message the user first
   tools/heartbeat_tool.py set_heartbeat / wake_me_in — the agent paces itself
@@ -109,6 +111,14 @@ and who it works for. They are checked when the agent starts (the console
 logs which loaded) and re-read at the start of every run: each chat,
 heartbeat beat, routine and memory consolidation. An edit lands without a
 restart. While any of them is missing, the agent asks the user to fill it in.
+
+## Interim messages
+
+When the model writes something before going back to its tools ("let me
+check that"), the web UI keeps it as a small, muted message above the reply,
+and it is logged so it is still there after a reload. It is left out of the
+agent's short-term memory and out of sleep-time consolidation, so it costs no
+context in later exchanges.
 
 ## Message-first
 
@@ -282,7 +292,17 @@ The agent can run shell commands on the host — one-shot with `run_command`, or
 in a persistent bash session on a pty (`terminal_open`, `terminal_run`,
 `terminal_read`, `terminal_send_keys`, `terminal_interrupt`, `terminal_list`,
 `terminal_close`) that keeps its working directory and environment between
-calls. How much it may do is set by `ACCESS_LEVEL` in
+calls.
+
+With tmux installed, each session is a tmux session on Amadeus's own tmux
+server (`-L amadeus`, separate from yours). It keeps running when the server
+restarts, so the agent can leave a long job going and check on it later, from
+a chat or a heartbeat. You can watch it or take over with
+`tmux -L amadeus attach -t <name>`. The dashboard's Terminals card lists the
+open sessions with their attach commands. Without tmux, sessions are bash
+processes on a pty that end with the server. At most four are open at once.
+
+How much it may do is set by `ACCESS_LEVEL` in
 `src/amadeus_amth/tools/terminal_linux.py`, or by `AMADEUS_TERMINAL_ACCESS` in
 `.env`:
 

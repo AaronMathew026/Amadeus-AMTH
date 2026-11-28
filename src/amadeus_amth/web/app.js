@@ -411,6 +411,21 @@ function addTurn(role, text, time = clock(), proactive = false) {
   return bubble;
 }
 
+// What Amadeus wrote mid-reply before going back to its tools ("let me
+// check"): a small message that stays in the chat. `before` is the reply
+// still being written, so it lands above it; from history it is appended in
+// order. It isn't counted as a message and can't be replayed.
+function addInterim(text, time = clock(), before = null) {
+  document.body.classList.add("started");
+  const turn = document.createElement("div");
+  turn.className = "turn interim";
+  turn.title = `${time} · interim, not kept in memory`;
+  turn.innerHTML = '<div class="bubble"></div>';
+  setBody(turn.querySelector(".bubble"), text, true);
+  if (before) before.before(turn);
+  else log.append(turn);
+}
+
 // Only the newest few replies can be replayed; the server keeps just that many clips.
 const REPLAY_LIMIT = 5;
 
@@ -517,6 +532,12 @@ async function streamReply(response, bubble) {
       if (event.type === "delta") draft += event.text;
       else if (event.type === "replace") draft = event.text;
       else if (event.type === "status") activity = event.text;
+      else if (event.type === "note") {
+        const following = atBottom();
+        addInterim(event.text, clock(), bubble.closest(".turn"));
+        draft = "";
+        if (following) scrollDown();
+      }
       else if (event.type === "tools") {
         // That turn's text was not the reply; the model is working instead.
         draft = "";
@@ -549,7 +570,10 @@ async function loadHistory() {
   try {
     const r = await fetch("/history", { cache: "no-store" });
     if (!r.ok) return;
-    for (const t of (await r.json()).turns) addTurn(t.role, t.text, t.time, t.proactive);
+    for (const t of (await r.json()).turns) {
+      if (t.interim) addInterim(t.text, t.time);
+      else addTurn(t.role, t.text, t.time, t.proactive);
+    }
   } catch {
     // Offline: start with an empty log; ping() shows the status.
   }

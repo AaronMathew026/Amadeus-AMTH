@@ -104,6 +104,10 @@ a.tool-btn { text-decoration: none; }
 .turn.proactive { border-left-style: dashed; }
 .tag .reached { color: var(--amber); letter-spacing: .14em; }
 .bubble { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* interim: what Amadeus said mid-reply before going back to its tools */
+.turn.interim { margin: -10px 0 14px; border-left: 2px dotted var(--line-hi); }
+.turn.interim .bubble { font-size: 13px; line-height: 1.5; color: var(--muted); }
+.turn.interim .md strong { color: var(--text); }
 .turn.error .bubble { color: #ffb3bb; }
 
 .typing { display: inline-flex; gap: 5px; padding: 6px 0; }
@@ -287,6 +291,8 @@ body.dash { height: auto; min-height: 100%; overflow: auto; }
 .feed li b { flex: none; font: 600 11px/1.9 var(--mono); color: var(--amber); }
 .feed li span { white-space: pre-wrap; overflow-wrap: anywhere; }
 .feed li.muted { color: var(--muted); }
+.feed li:has(.attach) { flex-wrap: wrap; }
+.feed li .attach { flex-basis: 100%; padding: 4px 8px; font: 11px/1.5 var(--mono); color: var(--amber); background: var(--bg); border: 1px solid var(--line); user-select: all; overflow-wrap: anywhere; }
 .card table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .card th, .card td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; }
 .card th { font: 600 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }

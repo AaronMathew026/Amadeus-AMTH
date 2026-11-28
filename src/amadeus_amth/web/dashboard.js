@@ -82,6 +82,12 @@ function render(data) {
   $("core").textContent = data.memory.core || "(empty: filled in by the first consolidation)";
   $("core-size").textContent = `${data.memory.core.length} / ${data.memory.core_limit} characters`;
 
+  feed($("terminals"), data.terminals, (t) => {
+    const state = t.running ? `running ${t.running}` : "at its prompt";
+    const li = entry(t.name, `${state} · ${t.path}${t.attached ? " · you're attached" : ""}`);
+    if (t.attach) li.append(el("code", t.attach, "attach"));
+    return li;
+  }, "No terminals open.");
   feed($("skills"), data.skills, (s) => entry(s.name, `${s.description} (${s.path})`), "No skills found.");
   pairs($("connections"), Object.entries(data.connections).map(([k, ok]) => [k, ok ? "✓ yes" : "✗ no"]));
 }
