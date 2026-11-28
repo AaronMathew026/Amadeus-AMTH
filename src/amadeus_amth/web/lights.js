@@ -1,5 +1,5 @@
-/* Pixel kaomoji for the chat sidebar: hand-drawn 35x24 sprite grids, one
-   animation per emotion. Kaomoji.set(name) swaps the emotion being animated. */
+/* The "lights": a pixel face for the chat sidebar, hand-drawn 35x24 sprite grids, one
+   animation per emotion. Lights.set(name) swaps the emotion being animated. */
 (() => {
 const W = 35, H = 24, S = 6;
 const COLORS = {
@@ -126,7 +126,7 @@ function paint(ctx, grid) {
   }));
 }
 
-const canvas = document.getElementById("kaomoji");
+const canvas = document.getElementById("lights");
 if (!canvas) return;
 const ctx = canvas.getContext("2d");
 canvas.width = W * S;
@@ -167,7 +167,7 @@ let enabled = true;
 document.addEventListener("visibilitychange", run);
 run();
 
-window.Kaomoji = {
+window.Lights = {
   names: EMOTIONS.map(e => e.name),
   set(name) {
     if (!byName[name]) return;

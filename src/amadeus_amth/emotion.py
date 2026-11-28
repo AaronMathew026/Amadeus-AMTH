@@ -1,4 +1,4 @@
-"""Emotion classifier for the sidebar kaomoji.
+"""Emotion classifier for the sidebar lights (the animated face).
 
 The UI asks for this *after* a reply is already on screen, so the extra beam
 call never delays the answer. Any failure falls back to a neutral face.
@@ -8,7 +8,7 @@ import ollama
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-# Must match the EMOTIONS names in web/kaomoji.js.
+# Must match the EMOTIONS names in web/lights.js.
 EMOTIONS = [
     "Happy", "Overjoyed", "Smiling", "Pouting", "Sad", "Crying", "Angry",
     "Surprised", "Embarrassed", "Sleepy", "In Love", "Winking", "Confused",

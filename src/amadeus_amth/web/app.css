@@ -52,8 +52,8 @@ button, input, textarea { font: inherit; color: inherit; }
 .viewport .bl { bottom: -1px; left: -1px; border-width: 0 0 2px 2px; }
 .viewport .br { bottom: -1px; right: -1px; border-width: 0 2px 2px 0; }
 .viewport > .label { display: block; margin-bottom: 10px; }
-#kaomoji { display: block; width: 100%; height: auto; image-rendering: pixelated; }
-body.no-kaomoji .viewport { display: none; }
+#lights { display: block; width: 100%; height: auto; image-rendering: pixelated; }
+body.no-lights .viewport { display: none; }
 
 .telemetry { margin: 0; display: grid; gap: 1px; background: var(--line); border: 1px solid var(--line); }
 .telemetry > div { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; background: var(--panel); font: 12px/1 var(--mono); }

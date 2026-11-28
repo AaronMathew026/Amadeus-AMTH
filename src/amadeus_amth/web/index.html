@@ -28,7 +28,7 @@
 
     <section class="viewport" id="face-box" aria-label="Amadeus expression">
       <i class="tl"></i><i class="tr"></i><i class="bl"></i><i class="br"></i>
-      <canvas id="kaomoji" aria-hidden="true"></canvas>
+      <canvas id="lights" aria-hidden="true"></canvas>
     </section>
 
     <dl class="telemetry">
@@ -175,10 +175,10 @@
     </section>
 
     <section class="field">
-      <label for="kaomoji-enabled">Face animation</label>
+      <label for="lights-enabled">Face animation</label>
       <p class="help">Show the pixel face in the sidebar. It reacts to Amadeus's replies. Turning it off also stops the emotion lookups.</p>
       <label class="check-row">
-        <input type="checkbox" id="kaomoji-enabled">
+        <input type="checkbox" id="lights-enabled">
         <span>Show animated face</span>
       </label>
     </section>
@@ -206,7 +206,7 @@
 <audio id="voice-player" preload="none"></audio>
 
 <script src="vendor/katex/katex.min.js"></script>
-<script src="kaomoji.js"></script>
+<script src="lights.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

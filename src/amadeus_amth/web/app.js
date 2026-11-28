@@ -558,12 +558,12 @@ async function loadHistory() {
 // Fire and forget: the face follows a message, it never holds it up.
 // Skipped when the face is switched off, so no beam call is spent on it.
 function react(text) {
-  if (document.body.classList.contains("no-kaomoji")) return;
+  if (document.body.classList.contains("no-lights")) return;
   fetch("/emotion", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ text }),
-  }).then((e) => e.json()).then((d) => window.Kaomoji?.set(d.emotion)).catch(() => {});
+  }).then((e) => e.json()).then((d) => window.Lights?.set(d.emotion)).catch(() => {});
 }
 
 /* ---------------- messages Amadeus starts ----------------
@@ -1017,17 +1017,17 @@ voiceEnabled.addEventListener("change", () => {
   if (!voiceEnabled.checked) voicePlayer.pause();
 });
 
-const kaomojiEnabled = document.getElementById("kaomoji-enabled");
-const KAOMOJI_ENABLED_KEY = "amadeus:kaomoji-enabled";
-function applyKaomoji() {
-  document.body.classList.toggle("no-kaomoji", !kaomojiEnabled.checked);
-  window.Kaomoji?.enable(kaomojiEnabled.checked);
+const lightsEnabled = document.getElementById("lights-enabled");
+const LIGHTS_ENABLED_KEY = "amadeus:lights-enabled";
+function applyLights() {
+  document.body.classList.toggle("no-lights", !lightsEnabled.checked);
+  window.Lights?.enable(lightsEnabled.checked);
 }
-kaomojiEnabled.checked = store.get(KAOMOJI_ENABLED_KEY) !== "0";
-applyKaomoji();
-kaomojiEnabled.addEventListener("change", () => {
-  store.set(KAOMOJI_ENABLED_KEY, kaomojiEnabled.checked ? "1" : "0");
-  applyKaomoji();
+lightsEnabled.checked = store.get(LIGHTS_ENABLED_KEY) !== "0";
+applyLights();
+lightsEnabled.addEventListener("change", () => {
+  store.set(LIGHTS_ENABLED_KEY, lightsEnabled.checked ? "1" : "0");
+  applyLights();
 });
 
 function playVoice(path) {
