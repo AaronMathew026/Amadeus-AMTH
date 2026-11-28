@@ -258,6 +258,8 @@ All optional except `BASE_MODEL`:
 | `RESEARCH_MODEL` | Research mode's model (default `BASE_MODEL`) |
 | `DEEPTHINK_MODEL` | DeepThink's model (default `BASE_MODEL`) |
 | `SYSTEM_PROMPT` | the agent's base system prompt |
+| `VOICE_ID` | the ElevenLabs voice replies are spoken in — required for voice |
+| `TAGGING_PROMPT` | system prompt for the beam call that tags a reply for speech; unset, replies are spoken untagged |
 | `HOUSEKEEPING_PROMPT` | what each heartbeat beat sends the agent |
 | `HEARTBEAT_MINUTES` | the starting heartbeat interval (default 60) |
 | `AMADEUS_TIMEZONE` | the user's timezone, e.g. `Europe/London` (default: the server's) |
