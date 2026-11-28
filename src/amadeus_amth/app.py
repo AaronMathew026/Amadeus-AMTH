@@ -1,14 +1,15 @@
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -115,7 +116,7 @@ _streaming = set()
 
 
 @app.post("/chat/stream")
-async def chat_stream(request: ChatRequest):
+async def chat_stream(request: ChatRequest, http_request: Request):
     """/chat as it happens, as Server-Sent Events: one `data: {json}` event
     per change.
 
@@ -126,6 +127,10 @@ async def chat_stream(request: ChatRequest):
     {"type": "status", "text"}      what a pipeline mode (DeepThink) is doing
     {"type": "done", "response", "audio"}   the finished reply, as /chat returns it
     {"type": "error", "message"}    the exchange failed
+
+    Sent as SSE to a client that asks for it (Accept: text/event-stream);
+    otherwise as NDJSON, one event per line, which is what web clients from
+    before the switch to SSE still expect.
     """
     events = asyncio.Queue()
 
@@ -142,13 +147,27 @@ async def chat_stream(request: ChatRequest):
     _streaming.add(task)
     task.add_done_callback(_streaming.discard)
 
+    # The current app.js asks for text/event-stream. A request that doesn't
+    # comes from an app.js the browser cached before this endpoint switched
+    # from NDJSON to SSE: it would choke on "data:" lines, so it gets the
+    # NDJSON it understands, plus a header telling the browser to drop its
+    # cache so the next load fetches the current page.
+    legacy = "text/event-stream" not in http_request.headers.get("accept", "")
+    frame = (lambda event: json.dumps(event) + "\n") if legacy else sse
+
     async def stream():
         while True:
             event = await events.get()
-            yield sse(event)
+            yield frame(event)
             if event["type"] in ("done", "error"):
                 return
 
+    if legacy:
+        return StreamingResponse(
+            stream(),
+            media_type="application/x-ndjson",
+            headers={**SSE_HEADERS, "Clear-Site-Data": '"cache"'},
+        )
     return StreamingResponse(stream(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
@@ -363,6 +382,46 @@ def dashboard_data():
 def history():
     """Today's conversation only, as structured turns for the web UI."""
     return {"turns": read_log()}
+
+
+# A local script or stylesheet referenced from a page: src="app.js",
+# href="vendor/katex/katex.min.css". Anything with a scheme, query or
+# fragment is left alone.
+ASSET_REF = re.compile(r'((?:src|href)=")([\w./-]+\.(?:js|css))(")')
+
+
+def asset_version(name: str) -> str | None:
+    """A short hash of a web file's contents, or None if it doesn't exist."""
+    path = (WEB_DIR / name).resolve()
+    if not path.is_file() or WEB_DIR.resolve() not in path.parents:
+        return None
+    return hashlib.sha1(path.read_bytes()).hexdigest()[:10]
+
+
+def versioned_page(name: str) -> HTMLResponse:
+    """A page with ?v=<content hash> on each script and stylesheet it loads.
+
+    Changing a file changes its URL, so a browser can never pair a new page
+    with an app.js or app.css it cached from an older release — the cause of
+    a reply stream parsed in the wrong format and of styles that don't match
+    the markup."""
+    def stamp(m: re.Match) -> str:
+        version = asset_version(m[2])
+        return f"{m[1]}{m[2]}?v={version}{m[3]}" if version else m[0]
+
+    html = (WEB_DIR / name).read_text(encoding="utf-8")
+    return HTMLResponse(ASSET_REF.sub(stamp, html), headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/", include_in_schema=False)
+@app.get("/index.html", include_in_schema=False)
+def index_page():
+    return versioned_page("index.html")
+
+
+@app.get("/dashboard.html", include_in_schema=False)
+def dashboard_page():
+    return versioned_page("dashboard.html")
 
 
 class RevalidatingStaticFiles(StaticFiles):

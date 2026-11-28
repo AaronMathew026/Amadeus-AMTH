@@ -85,6 +85,8 @@ Serves on `http://127.0.0.2:8000`:
 * `POST /chat/stream` — the same exchange as Server-Sent Events, sent as it
   happens: `delta`, `replace`, `tools` and `status` while the reply is
   written, then `done` with the finished reply. The web UI uses this one.
+  Send `Accept: text/event-stream`; without it the events come as NDJSON
+  (one JSON object per line), the format older cached copies of the UI read.
 * `GET /events` — Server-Sent Events for everything the server says unasked:
   proactive messages, settings changes, finished beats
 
