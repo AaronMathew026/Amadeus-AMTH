@@ -1,6 +1,6 @@
-"""ntfy tools — let the model ping Aaron's phone in real time via ntfy.sh.
+"""ntfy tools — let the model ping the user's phone in real time via ntfy.sh.
 
-One tool, one job: send_ntfy posts a push notification to Aaron's personal
+One tool, one job: send_ntfy posts a push notification to the user's personal
 topic. The topic URL lives only in .env (TOPIC_URL) — never in source — so it
 cannot leak through the public repo. It is read at call time (after agent.py's
 load_dotenv) and there is deliberately no parameter that can redirect a send:
@@ -17,10 +17,8 @@ import os
 import urllib.error
 import urllib.request
 
-# Aaron's phone-ping channel (re-armed 2026-09-24 at his explicit request).
-# The URL is a credential — anyone who knows it can ping the phone — so it
-# lives in .env as TOPIC_URL, read at call time. Never hardcode it back here.
-# Channel record: workspace/shared/config/ntfy_channel.md
+# The user's phone-ping channel. The URL is a credential — anyone who knows it can ping the phone — so it
+# lives in .env as TOPIC_URL, read at call time. Never hardcode it here.
 def _topic_url() -> str:
     """Read the topic URL from the environment, erroring clearly if absent."""
     url = os.environ.get("TOPIC_URL", "").strip()
@@ -62,11 +60,11 @@ def _tool(fn):
 @_tool
 def send_ntfy(
     message: str,
-    title: str = "📡 AMADEUS → Aaron",
+    title: str = "📡 AMADEUS",
     priority: str = "default",
     tags: str = "bell",
 ) -> str:
-    """Send a real-time push notification to Aaron's phone via ntfy.sh."""
+    """Send a real-time push notification to the user's phone via ntfy.sh."""
     if not message or not message.strip():
         raise NtfyError("message is empty — nothing to send.")
     if priority not in VALID_PRIORITIES:
@@ -77,7 +75,7 @@ def send_ntfy(
 
     body = message.encode("utf-8")
     headers = {
-        "Title": (title or "📡 AMADEUS → Aaron").encode("utf-8"),
+        "Title": (title or "📡 AMADEUS").encode("utf-8"),
         "Priority": priority,
         "Tags": tags or "bell",
     }
@@ -98,7 +96,7 @@ SCHEMAS = [
         "function": {
             "name": "send_ntfy",
             "description": (
-                "Sends a real-time push notification to Aaron's phone via ntfy.sh. "
+                "Sends a real-time push notification to the user's phone via ntfy.sh. "
                 "For time-sensitive pings only — reminders, schedule changes, error "
                 "alerts, AFK pages. Non-urgent items belong in the next session brief "
                 "instead; do not spam the channel."
@@ -112,12 +110,12 @@ SCHEMAS = [
                     },
                     "title": {
                         "type": "string",
-                        "description": "Short headline shown above the body. Defaults to '📡 AMADEUS → Aaron'.",
+                        "description": "Short headline shown above the body. Defaults to '📡 AMADEUS'.",
                     },
                     "priority": {
                         "type": "string",
                         "enum": list(VALID_PRIORITIES),
-                        "description": "Urgency: 'high' only when Aaron needs to look now; 'default' for FYIs.",
+                        "description": "Urgency: 'high' only when the user needs to look now; 'default' for FYIs.",
                     },
                     "tags": {
                         "type": "string",

@@ -3,6 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from .agent import MAX_ITERATIONS_LIMIT, MIN_ITERATIONS
+from .heartbeat import MAX_INTERVAL, MIN_INTERVAL
 
 
 class ChatRequest(BaseModel):
@@ -28,4 +29,15 @@ class HousekeepingPromptRequest(BaseModel):
 class ChatModeRequest(BaseModel):
     # The keys of Amadeus.modes, spelled out so a mode that does not exist
     # comes back as a 422 like every other bad setting.
-    mode: Literal["full", "terminal"]
+    mode: Literal["full", "terminal", "research", "deepthink"]
+
+
+class HeartbeatRequest(BaseModel):
+    # Either or both; a field left out keeps its current value.
+    interval_minutes: int | None = Field(default=None, ge=MIN_INTERVAL, le=MAX_INTERVAL)
+    agent_can_adjust: bool | None = None
+
+
+class HeartbeatAnswerRequest(BaseModel):
+    # True applies the agent's pending request, False dismisses it.
+    apply: bool
