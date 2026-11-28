@@ -628,7 +628,8 @@ form.onsubmit = async (e) => {
     const files = await uploadAll(toUpload);
     const r = await fetch("/chat/stream", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      // Without this the server answers in the NDJSON an older app.js expects.
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
       body: JSON.stringify({ message: text, files, speak: voiceEnabled.checked }),
     });
     if (!r.ok) throw new Error(`server returned ${r.status}`);

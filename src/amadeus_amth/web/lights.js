@@ -93,9 +93,9 @@ function build(fr) {
   }));
   const d = fr.p;                                // the whole head bobs
 
-  // star clips
+  // star clips, mirrored about the centre column (17): 8..10 and 24..26
   stamp([".y.", "yyy", ".y."], 8, 9 + d, "y");
-  stamp([".y.", "yyy", ".y."], 25, 6 + d, "y");
+  stamp([".y.", "yyy", ".y."], 24, 6 + d, "y");
 
   if (fr.b) {                                    // blush
     const big = fr.b === 2;
