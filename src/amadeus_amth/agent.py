@@ -282,9 +282,13 @@ class _Preview:
             self.on_event({"type": "replace", "text": text})
         self.shown = text
 
-    def tools(self, names):
+    def tools(self, names, note=""):
+        """A turn ended in tool calls. Any text it wrote is not the reply but
+        an interim message ("let me look"), which is kept as a "note"."""
         self.shown = ""
         if self.on_event is not None:
+            if note:
+                self.on_event({"type": "note", "text": note})
             self.on_event({"type": "tools", "names": names})
 
     def status(self, text):
@@ -640,7 +644,10 @@ class Amadeus:
             if "content" in turn:
                 turn["content"] = strip_reasoning(turn["content"])
             turns.append(turn)
-            preview.tools([call.function.name for call in message.tool_calls])
+            preview.tools(
+                [call.function.name for call in message.tool_calls],
+                note=(turn.get("content") or "").strip(),
+            )
 
             # Tools block on shells, pty waits and file IO — run them in worker
             # threads so /chat and /health keep answering while a long command
@@ -688,9 +695,18 @@ class Amadeus:
 
     async def _finish(self, turns: list, reply: str, speak: bool) -> str:
         """Close the exchange with `reply`: commit it to memory in one piece,
-        start its voice in the background, and hand it back."""
+        start its voice in the background, and hand it back.
+
+        Interim text on the tool-call turns ("let me check") is dropped from
+        what is committed: it helped the model keep its thread during the
+        exchange, the user has seen it in the chat, and the next exchange
+        only needs the calls, their results and the reply."""
         turns.append({"role": "assistant", "content": reply})
-        await self.str_mem.commit(turns)
+        await self.str_mem.commit([
+            {**turn, "content": ""}
+            if turn.get("role") == "assistant" and turn.get("tool_calls") else turn
+            for turn in turns
+        ])
         if speak:
             gen_voice.speak(reply)
         return reply

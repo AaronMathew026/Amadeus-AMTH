@@ -20,7 +20,7 @@ from .agent import (
     Amadeus,
     DEFAULT_HOUSEKEEPING_PROMPT,
 )
-from .chat_log import HOUSEKEEPING_MARK, append_log, read_log, today_log
+from .chat_log import HOUSEKEEPING_MARK, INTERIM_MARK, append_log, read_log, today_log
 from .heartbeat import ROUTINES
 from .memory import core_memory
 from .models import (
@@ -31,7 +31,7 @@ from .models import (
     HousekeepingPromptRequest,
     MaxIterationsRequest,
 )
-from .tools import calendar_tool, web_tool
+from .tools import calendar_tool, terminal_linux, web_tool
 from .tools.workspace_tool import WORKSPACE_ROOT
 
 WEB_DIR = Path(__file__).parent / "web"
@@ -87,7 +87,16 @@ async def run_chat(request: ChatRequest, on_event=None) -> dict:
     append_log("User", request.message + attached)
     # Extracting an attachment's text (a PDF especially) is blocking work.
     message = await asyncio.to_thread(uploads.attach, request.message, request.files)
-    reply = await app.state.agent.chat(message, speak=request.speak, on_event=on_event)
+
+    def relay(event):
+        # Interim messages go in the log as they happen, so the chat shows
+        # them in place after a reload too.
+        if event["type"] == "note":
+            append_log("Amadeus", f"{INTERIM_MARK} {event['text']}")
+        if on_event is not None:
+            on_event(event)
+
+    reply = await app.state.agent.chat(message, speak=request.speak, on_event=relay)
     append_log("Amadeus", reply)
     # Point at this reply's own clip, not output.mp3: when voice generation
     # fails or a path returns without speaking, output.mp3 still holds the
@@ -122,8 +131,9 @@ async def chat_stream(request: ChatRequest, http_request: Request):
 
     {"type": "delta", "text"}       more of the reply being written
     {"type": "replace", "text"}     the reply so far, rewritten from scratch
-    {"type": "tools", "names"}      that turn ended in tool calls, now running;
-                                    its text was not the reply
+    {"type": "note", "text"}        that turn's text, which was not the reply:
+                                    an interim message, kept in the chat
+    {"type": "tools", "names"}      that turn ended in tool calls, now running
     {"type": "status", "text"}      what a pipeline mode (DeepThink) is doing
     {"type": "done", "response", "audio"}   the finished reply, as /chat returns it
     {"type": "error", "message"}    the exchange failed
@@ -370,6 +380,7 @@ def dashboard_data():
             "core_limit": core_memory.CORE_MEMORY_LIMIT,
         },
         "skills": skills.list_skills(),
+        "terminals": terminal_linux.list_sessions(),
         "connections": {
             "web search (SearXNG)": bool(web_tool.SEARXNG_URL),
             "calendar (gog)": Path(calendar_tool.GOG).is_file(),
@@ -380,8 +391,9 @@ def dashboard_data():
 
 @app.get("/history")
 def history():
-    """Today's conversation only, as structured turns for the web UI."""
-    return {"turns": read_log()}
+    """Today's conversation only, as structured turns for the web UI,
+    interim messages included."""
+    return {"turns": read_log(include_interim=True)}
 
 
 # A local script or stylesheet referenced from a page: src="app.js",

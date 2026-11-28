@@ -20,6 +20,11 @@ HOUSEKEEPING_MARK = "(housekeeping beat)"
 # in the file so history can show the message as such, and is stripped before
 # the text reaches the UI.
 PROACTIVE_MARK = "(reached out)"
+# What the agent wrote mid-exchange before going back to its tools ("let me
+# check that"). Shown in the chat UI as a small message so the user can follow
+# along; kept out of the agent's memory, and out of everything here that reads
+# the log as conversation (consolidation, the dashboard's counts).
+INTERIM_MARK = "(interim)"
 
 # Each turn starts with "[HH:MM] User: " or "[HH:MM] Amadeus: "; any line that
 # doesn't is a continuation of a multi-line message.
@@ -40,9 +45,10 @@ def append_log(speaker: str, text: str):
         f.write(f"[{datetime.now():%H:%M}] {speaker}: {text}\n")
 
 
-def read_log(include_housekeeping: bool = False) -> list[dict]:
-    """Today's turns as {"role", "time", "text", "proactive"} dicts, oldest
-    first. Housekeeping beats are left out unless asked for."""
+def read_log(include_housekeeping: bool = False, include_interim: bool = False) -> list[dict]:
+    """Today's turns as {"role", "time", "text", "proactive", "interim"}
+    dicts, oldest first. Housekeeping beats and interim messages are left out
+    unless asked for."""
     turns = []
     with open(today_log(), "r", encoding="utf-8", errors="replace") as f:
         for line in f.read().splitlines():
@@ -54,12 +60,15 @@ def read_log(include_housekeeping: bool = False) -> list[dict]:
                 turns[-1]["text"] += "\n" + line
 
     for turn in turns:
-        turn["proactive"] = turn["text"].startswith(PROACTIVE_MARK)
-        if turn["proactive"]:
-            turn["text"] = turn["text"][len(PROACTIVE_MARK):].lstrip()
-    if include_housekeeping:
-        return turns
-    return [t for t in turns if not t["text"].startswith(HOUSEKEEPING_MARK)]
+        for key, mark in (("proactive", PROACTIVE_MARK), ("interim", INTERIM_MARK)):
+            turn[key] = turn["text"].startswith(mark)
+            if turn[key]:
+                turn["text"] = turn["text"][len(mark):].lstrip()
+    return [
+        t for t in turns
+        if (include_housekeeping or not t["text"].startswith(HOUSEKEEPING_MARK))
+        and (include_interim or not t["interim"])
+    ]
 
 
 def last_user_time() -> datetime | None:
