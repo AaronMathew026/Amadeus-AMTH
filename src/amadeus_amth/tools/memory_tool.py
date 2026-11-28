@@ -13,7 +13,7 @@ built by build_functions(lt_mem) instead of being a module constant.
 
 import functools
 
-from ..memory.lt_memory import LongTermMemory
+from ..memory.lt_memory import LongTermMemory, format_memories
 
 
 def _tool(fn):
@@ -42,20 +42,23 @@ def build_functions(lt_mem: LongTermMemory) -> dict:
     @_tool
     def save_memory(text: str) -> str:
         print(f"[memory] save_memory: {text!r}")
-        memory_id = lt_mem.save_memory(text)
-        if memory_id is None:
+        saved = lt_mem.save_memory(text)
+        if saved is None:
             return "Error: the memory could not be saved (embedding failed)."
+        memory_id, replaced = saved
+        if replaced:
+            return f"Updated an existing memory that said nearly the same thing (id {memory_id})."
         return f"Saved to long-term memory (id {memory_id})."
 
     @_tool
-    def retrieve_memory(query: str, top_k: int = 2) -> str:
+    def retrieve_memory(query: str, top_k: int = 5) -> str:
         print(f"[memory] retrieve_memory: {query!r} (top_k={top_k})")
-        documents = lt_mem.retrieve_memory(query, top_k=top_k)
-        if documents is None:
+        memories = lt_mem.retrieve_memory(query, top_k=top_k)
+        if memories is None:
             return "Error: the memory search failed (embedding failed)."
-        if not documents:
+        if not memories:
             return "No relevant memories found."
-        return "\n".join(f"- {doc}" for doc in documents)
+        return format_memories(memories)
 
     return {
         "save_memory": save_memory,
@@ -72,7 +75,9 @@ SCHEMAS = [
                 "Stores a piece of information in long-term memory so it can be "
                 "recalled in future conversations. Use it for durable facts, "
                 "preferences and decisions worth remembering — not for details "
-                "that only matter for the current exchange."
+                "that only matter for the current exchange. A memory that says "
+                "nearly the same as an existing one replaces it, so saving a "
+                "corrected or updated fact is how to change an old one."
             ),
             "parameters": {
                 "type": "object",
@@ -109,7 +114,7 @@ SCHEMAS = [
                     },
                     "top_k": {
                         "type": "integer",
-                        "description": "How many memories to return. Defaults to 2.",
+                        "description": "The most memories to return; weak matches are dropped. Defaults to 5.",
                     },
                 },
                 "required": ["query"],

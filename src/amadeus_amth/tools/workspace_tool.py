@@ -2,6 +2,7 @@
 
 import functools
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -197,6 +198,42 @@ def search_files(query: str, path: str = ".") -> str:
         return f"Error: '{path}' is not a valid directory."
     matches = [p.relative_to(root).as_posix() for p in root.rglob(query)]
     return "\n".join(matches) if matches else f"No files matched '{query}'."
+
+
+# Enough to find things without one broad pattern flooding the context.
+MAX_GREP_MATCHES = 100
+# Files bigger than this are skipped: logs and dumps, not notes.
+MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
+
+
+@_tool
+def grep_files(pattern: str, path: str = ".", glob: str = "*", ignore_case: bool = True) -> str:
+    """Search the contents of text files for a regular expression and return
+    the matching lines as 'path:line: text'. Binary and very large files are
+    skipped, as are symlinked directories."""
+    print(f"[workspace] grep_files: {pattern!r} in '{path}' ({glob})")
+    root = _safe_path(path)
+    if not root.is_dir():
+        return f"Error: '{path}' is not a valid directory."
+    try:
+        regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+    except re.error as e:
+        return f"Error: '{pattern}' is not a valid regular expression: {e}"
+
+    matches = []
+    for file in sorted(root.rglob(glob)):
+        if not file.is_file() or file.stat().st_size > MAX_GREP_FILE_BYTES:
+            continue
+        try:
+            lines = file.read_text(encoding="utf-8").splitlines()
+        except (UnicodeDecodeError, OSError):
+            continue  # binary or unreadable: not what a text search is for
+        for number, line in enumerate(lines, 1):
+            if regex.search(line):
+                matches.append(f"{file.relative_to(root).as_posix()}:{number}: {line.strip()[:300]}")
+                if len(matches) == MAX_GREP_MATCHES:
+                    return "\n".join(matches) + f"\n[stopped at {MAX_GREP_MATCHES} matches: narrow the pattern or path]"
+    return "\n".join(matches) if matches else f"No lines matched '{pattern}'."
 
 
 @_tool
@@ -408,6 +445,42 @@ SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "grep_files",
+            "description": (
+                "Searches inside files for a regular expression and returns the "
+                "matching lines as 'path:line: text'. Use it to find notes, "
+                "plans or code by what they say; search_files matches names only."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "A regular expression, e.g. 'deadline|due' or 'TODO.*urgent'.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": (
+                            "Directory to search. Relative paths resolve from the workspace root; paths outside the workspace are refused. "
+                            "Omit for the workspace root."
+                        ),
+                    },
+                    "glob": {
+                        "type": "string",
+                        "description": "Only files whose names match this glob, e.g. '*.md'. Defaults to every file.",
+                    },
+                    "ignore_case": {
+                        "type": "boolean",
+                        "description": "Match regardless of case. Defaults to true.",
+                    },
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "create_directory",
             "description": (
                 "Creates a new directory, including any necessary parent directories."
@@ -437,5 +510,6 @@ FUNCTIONS = {
     "read_directory": read_directory,
     "file_exists": file_exists,
     "search_files": search_files,
+    "grep_files": grep_files,
     "create_directory": create_directory,
 }

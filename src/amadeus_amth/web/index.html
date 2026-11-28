@@ -36,9 +36,15 @@
       <div><dt>LATENCY</dt><dd id="t-last">—</dd></div>
       <div><dt>VOICE</dt><dd id="t-voice">ON</dd></div>
       <div><dt>MODE</dt><dd id="t-mode">—</dd></div>
+      <div><dt>NEXT BEAT</dt><dd id="t-beat">—</dd></div>
     </dl>
 
     <div class="grow"></div>
+
+    <a class="tool-btn" href="dashboard.html" aria-label="Dashboard">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9"/><rect x="14" y="3" width="7" height="5"/><rect x="14" y="12" width="7" height="9"/><rect x="3" y="16" width="7" height="5"/></svg>
+      <span>Dashboard</span>
+    </a>
 
     <button type="button" class="tool-btn" id="settings-btn" aria-label="Settings" aria-haspopup="dialog" aria-expanded="false">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -90,7 +96,7 @@
   <div class="panel-body">
     <section class="field">
       <label id="mode-label">Chat mode</label>
-      <p class="help">Which Amadeus answers your next message. Both share the same conversation and long-term memory.</p>
+      <p class="help">Which Amadeus answers your next message. All of them share the same conversation and long-term memory.</p>
       <div class="modes" role="radiogroup" aria-labelledby="mode-label">
         <label class="mode">
           <input type="radio" name="chat-mode" value="full">
@@ -100,8 +106,39 @@
           <input type="radio" name="chat-mode" value="terminal">
           <span><b>Terminal</b><small><code data-model="terminal">…</code> · terminal tools only</small></span>
         </label>
+        <label class="mode">
+          <input type="radio" name="chat-mode" value="research">
+          <span><b>Research</b><small><code data-model="research">…</code> · searches several sources, writes a cited report</small></span>
+        </label>
+        <label class="mode">
+          <input type="radio" name="chat-mode" value="deepthink">
+          <span><b>DeepThink</b><small><code data-model="deepthink">…</code> · several drafts, reviewed and retried; no tools</small></span>
+        </label>
       </div>
       <p class="note" id="mode-note" role="status"></p>
+    </section>
+
+    <section class="field">
+      <label for="hb-num">Heartbeat</label>
+      <p class="help">How often Amadeus wakes on its own to look around, tidy up and decide whether to message you. <span id="hb-next"></span></p>
+      <div class="row">
+        <input type="number" id="hb-num" min="1" max="1440" step="1" inputmode="numeric" aria-label="Minutes between beats">
+        <span class="unit">minutes</span>
+        <button type="button" class="btn primary" id="save-hb" disabled>Save</button>
+      </div>
+      <label class="check-row">
+        <input type="checkbox" id="hb-agent">
+        <span>Let Amadeus change its own heartbeat</span>
+      </label>
+      <p class="help" id="hb-change"></p>
+      <div class="hb-request" id="hb-request" hidden>
+        <p id="hb-request-text"></p>
+        <div class="row btns">
+          <button type="button" class="btn primary" id="hb-apply">Apply</button>
+          <button type="button" class="btn ghost" id="hb-dismiss">Dismiss</button>
+        </div>
+      </div>
+      <p class="note" id="hb-note" role="status"></p>
     </section>
 
     <section class="field">
@@ -119,7 +156,7 @@
 
     <section class="field">
       <label for="hk-prompt">Housekeeping prompt</label>
-      <p class="help">The directive Amadeus sends itself on each hourly beat. Takes effect on the next beat.</p>
+      <p class="help">The directive Amadeus sends itself on each heartbeat. Takes effect on the next beat.</p>
       <textarea id="hk-prompt" rows="8" spellcheck="false"></textarea>
       <div class="row btns">
         <button type="button" class="btn primary" id="save-hk" disabled>Save</button>
@@ -163,7 +200,7 @@
     </section>
   </div>
 
-  <p class="panel-foot">Server settings apply to the running process and reset when it restarts. Voice and face are saved in this browser.</p>
+  <p class="panel-foot">Server settings apply to the running process and reset when it restarts, except the heartbeat, which is saved. Voice and face are saved in this browser.</p>
 </aside>
 
 <audio id="voice-player" preload="none"></audio>

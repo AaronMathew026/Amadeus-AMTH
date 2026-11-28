@@ -383,13 +383,20 @@ function showPending(bubble, activity = "") {
 }
 
 // Returns the bubble so a pending turn can be filled in once the reply lands.
-function addTurn(role, text, time = clock()) {
+// `proactive` marks a message Amadeus sent without being asked.
+function addTurn(role, text, time = clock(), proactive = false) {
   document.body.classList.add("started");
   const turn = document.createElement("div");
-  turn.className = `turn ${role}`;
+  turn.className = `turn ${role}${proactive ? " proactive" : ""}`;
   turn.innerHTML = '<div class="tag"><b></b><time></time></div><div class="bubble"></div>';
   turn.querySelector("b").textContent = role === "bot" ? "AMADEUS" : "YOU";
   turn.querySelector("time").textContent = time;
+  if (proactive) {
+    const mark = document.createElement("span");
+    mark.className = "reached";
+    mark.textContent = "REACHED OUT";
+    turn.querySelector("time").after(mark);
+  }
   const bubble = turn.querySelector(".bubble");
   if (text === null) {
     showPending(bubble);
@@ -461,8 +468,16 @@ function fill(bubble, text, isError) {
   turn.querySelector("time").textContent = clock();
 }
 
-// The lines of a newline-delimited JSON response, parsed as they arrive.
-async function* ndjson(response) {
+// The JSON carried by one Server-Sent Event block ("data: {...}" lines), or
+// null for a block with no data, such as a keep-alive comment.
+function sseData(block) {
+  const data = block.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
+  return data ? JSON.parse(data) : null;
+}
+
+// The events of a Server-Sent Events response, parsed as they arrive.
+// EventSource can't POST, so /chat/stream is read by hand.
+async function* sseEvents(response) {
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffered = "";
   try {
@@ -470,11 +485,13 @@ async function* ndjson(response) {
       const { value, done } = await reader.read();
       if (done) break;
       buffered += value;
-      const lines = buffered.split("\n");
-      buffered = lines.pop();
-      for (const line of lines) if (line.trim()) yield JSON.parse(line);
+      const blocks = buffered.split("\n\n");
+      buffered = blocks.pop();
+      for (const block of blocks) {
+        const event = sseData(block);
+        if (event) yield event;
+      }
     }
-    if (buffered.trim()) yield JSON.parse(buffered);
   } finally {
     reader.cancel().catch(() => {});
   }
@@ -494,11 +511,12 @@ async function streamReply(response, bubble) {
     if (following) scrollDown();
   };
   try {
-    for await (const event of ndjson(response)) {
+    for await (const event of sseEvents(response)) {
       if (event.type === "done") return event;
       if (event.type === "error") throw new Error(event.message);
       if (event.type === "delta") draft += event.text;
       else if (event.type === "replace") draft = event.text;
+      else if (event.type === "status") activity = event.text;
       else if (event.type === "tools") {
         // That turn's text was not the reply; the model is working instead.
         draft = "";
@@ -531,9 +549,61 @@ async function loadHistory() {
   try {
     const r = await fetch("/history", { cache: "no-store" });
     if (!r.ok) return;
-    for (const t of (await r.json()).turns) addTurn(t.role, t.text, t.time);
+    for (const t of (await r.json()).turns) addTurn(t.role, t.text, t.time, t.proactive);
   } catch {
     // Offline: start with an empty log; ping() shows the status.
+  }
+}
+
+// Fire and forget: the face follows a message, it never holds it up.
+// Skipped when the face is switched off, so no beam call is spent on it.
+function react(text) {
+  if (document.body.classList.contains("no-kaomoji")) return;
+  fetch("/emotion", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+  }).then((e) => e.json()).then((d) => window.Kaomoji?.set(d.emotion)).catch(() => {});
+}
+
+/* ---------------- messages Amadeus starts ----------------
+   GET /events carries what the server says unprompted. It is held open only
+   while the page is visible: with no page listening, the server pushes a
+   proactive message to the phone instead, so a tab left in the background
+   doesn't swallow it. Coming back, catchUp() shows what arrived meanwhile. */
+let events = null;
+
+function showProactive(text, time) {
+  addTurn("bot", text, time, true);
+  react(text);
+}
+
+function openEvents() {
+  if (events) return;
+  events = new EventSource("/events");
+  events.onmessage = (e) => {
+    const event = JSON.parse(e.data);
+    if (event.type === "message") showProactive(event.text, event.time);
+    // The agent re-paced its heartbeat, or a beat finished: refresh the readouts.
+    else settingsRequest("/settings").catch(() => {});
+  };
+}
+
+function closeEvents() {
+  events?.close();
+  events = null;
+}
+
+async function catchUp() {
+  try {
+    const r = await fetch("/history", { cache: "no-store" });
+    if (!r.ok) return;
+    const shown = new Set([...log.querySelectorAll(".turn.proactive")].map((t) => t.dataset.text));
+    for (const t of (await r.json()).turns) {
+      if (t.proactive && !shown.has(t.text)) showProactive(t.text, t.time);
+    }
+  } catch {
+    // Offline: ping() shows the status.
   }
 }
 
@@ -568,15 +638,7 @@ form.onsubmit = async (e) => {
     if (following) scrollDown();
     tLast.textContent = Math.round(performance.now() - t0) + " ms";
     playVoice(result.audio);
-    // Fire and forget: the face follows the reply, it never holds it up.
-    // Skipped when the face is switched off, so no beam call is spent on it.
-    if (!document.body.classList.contains("no-kaomoji")) {
-      fetch("/emotion", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: result.response }),
-      }).then((e) => e.json()).then((d) => window.Kaomoji?.set(d.emotion)).catch(() => {});
-    }
+    react(result.response);
     setStatus(true);
   } catch (err) {
     fill(pending, String(err), true);
@@ -625,6 +687,16 @@ const VOICE_ENABLED_KEY = "amadeus:voice-enabled";
 const modeInputs = [...document.querySelectorAll('input[name="chat-mode"]')];
 const modeNote = document.getElementById("mode-note");
 const tMode = document.getElementById("t-mode");
+const hbNum = document.getElementById("hb-num");
+const saveHb = document.getElementById("save-hb");
+const hbAgent = document.getElementById("hb-agent");
+const hbNext = document.getElementById("hb-next");
+const hbChange = document.getElementById("hb-change");
+const hbRequest = document.getElementById("hb-request");
+const hbRequestText = document.getElementById("hb-request-text");
+const hbNote = document.getElementById("hb-note");
+const tBeat = document.getElementById("t-beat");
+const hhmm = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 // Last state the server confirmed. Every field compares against this to decide
 // whether it is dirty, so Save only lights up when there is a real change.
@@ -639,16 +711,21 @@ function note(el, text, kind) {
   }
 }
 
-function iterValue() {
-  const n = parseInt(iterNum.value, 10);
+// A number input's value if it is a whole number within its min/max, else null.
+function boundedValue(input) {
+  const n = parseInt(input.value, 10);
   if (!Number.isFinite(n)) return null;
-  const lo = parseInt(iterNum.min, 10), hi = parseInt(iterNum.max, 10);
+  const lo = parseInt(input.min, 10), hi = parseInt(input.max, 10);
   return n < lo || n > hi ? null : n;
 }
+const iterValue = () => boundedValue(iterNum);
+const hbValue = () => boundedValue(hbNum);
 
 function syncPanel() {
   const n = iterValue();
   saveIter.disabled = n === null || !settings || n === settings.max_iterations;
+  const beat = hbValue();
+  saveHb.disabled = beat === null || !settings || beat === settings.heartbeat.interval_minutes;
   const prompt = hkPrompt.value.trim();
   saveHk.disabled = !prompt || !settings || prompt === settings.housekeeping_prompt;
   // Nothing to reset to when the prompt on the server is already the default.
@@ -660,14 +737,36 @@ function syncPanel() {
 function applySettings(data) {
   const iterDirty = settings && iterValue() !== settings.max_iterations;
   const hkDirty = settings && hkPrompt.value.trim() !== settings.housekeeping_prompt;
+  const hbDirty = settings && hbValue() !== settings.heartbeat.interval_minutes;
   settings = data;
 
   iterNum.min = iterRange.min = data.min_iterations;
   iterNum.max = iterRange.max = data.max_iterations_limit;
   if (!iterDirty) iterNum.value = iterRange.value = data.max_iterations;
   if (!hkDirty) hkPrompt.value = data.housekeeping_prompt;
+  hbNum.min = data.heartbeat.min_interval;
+  hbNum.max = data.heartbeat.max_interval;
+  if (!hbDirty) hbNum.value = data.heartbeat.interval_minutes;
   syncPanel();
   syncMode();
+  syncHeartbeat();
+}
+
+// Everything about the heartbeat that only the server decides: when the next
+// beat is, who last changed the pace and why, and any request from the agent.
+function syncHeartbeat() {
+  const hb = settings.heartbeat;
+  hbAgent.checked = hb.agent_can_adjust;
+  hbNext.textContent = `Next beat at ${hhmm(hb.next_beat_at)}.`;
+  tBeat.textContent = hhmm(hb.next_beat_at);
+  const c = hb.last_change;
+  hbChange.textContent = c
+    ? `Set to ${c.minutes} min by ${c.by === "Amadeus" ? "Amadeus" : "you"} at ${hhmm(c.at)}${c.reason ? ` — “${c.reason}”` : ""}.`
+    : "";
+  hbRequest.hidden = !hb.request;
+  if (hb.request) {
+    hbRequestText.textContent = `Amadeus asks to beat every ${hb.request.minutes} min: “${hb.request.reason}”`;
+  }
 }
 
 // The mode is a server setting, so the radios always show the server's
@@ -730,6 +829,7 @@ iterNum.addEventListener("input", () => {
   syncPanel();
 });
 hkPrompt.addEventListener("input", syncPanel);
+hbNum.addEventListener("input", syncPanel);
 
 async function withButton(button, noteEl, work, okText) {
   button.disabled = true;
@@ -763,6 +863,31 @@ resetHk.onclick = () =>
     hkPrompt.value = settings ? settings.housekeeping_prompt : hkPrompt.value;
     await settingsRequest("/settings/housekeeping-prompt/reset");
   }, "Housekeeping prompt reset to the default.");
+
+saveHb.onclick = () => {
+  const n = hbValue();
+  if (n === null) return note(hbNote, "Pick a whole number of minutes in range.", "bad");
+  withButton(saveHb, hbNote, () =>
+    settingsRequest("/settings/heartbeat", { interval_minutes: n }),
+    `Saved — a beat every ${n} minute${n === 1 ? "" : "s"}.`);
+};
+
+hbAgent.addEventListener("change", () => {
+  const allowed = hbAgent.checked;
+  settingsRequest("/settings/heartbeat", { agent_can_adjust: allowed })
+    .then(() => note(hbNote, allowed
+      ? "Amadeus can now pace its own heartbeat."
+      : "Amadeus will ask you before changing its heartbeat.", "ok"))
+    .catch((err) => { note(hbNote, String(err), "bad"); syncHeartbeat(); });
+});
+
+for (const [id, apply] of [["hb-apply", true], ["hb-dismiss", false]]) {
+  const button = document.getElementById(id);
+  button.onclick = () =>
+    withButton(button, hbNote, () =>
+      settingsRequest("/settings/heartbeat/request", { apply }),
+      apply ? "Applied." : "Dismissed.");
+}
 
 // A radio has nothing to confirm, so a pick applies straight away.
 for (const input of modeInputs) {
@@ -917,17 +1042,19 @@ document.getElementById("today").textContent = new Date()
   .toLocaleDateString([], { weekday: "short", year: "numeric", month: "short", day: "numeric" })
   .toUpperCase();
 
-// A hidden tab has nothing worth polling.
+// A hidden tab has nothing worth polling, and shouldn't count as listening.
 let pingTimer = setInterval(ping, 30000);
 document.addEventListener("visibilitychange", () => {
   clearInterval(pingTimer);
-  if (document.hidden) return;
+  if (document.hidden) return closeEvents();
   pingTimer = setInterval(ping, 30000);
   ping();
+  openEvents();
+  catchUp();
 });
 
 if (!touch) msg.focus();
-loadHistory();
+loadHistory().then(() => { if (!document.hidden) openEvents(); });
 ping();
 // For the MODE readout; the drawer fetches its own fresh copy when opened.
 settingsRequest("/settings").catch(() => {});
