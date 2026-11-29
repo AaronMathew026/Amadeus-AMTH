@@ -12,6 +12,12 @@ class ChatRequest(BaseModel):
     files: list[str] = []
     # False when voice is switched off in the UI: no TTS (ElevenLabs) calls at all.
     speak: bool = True
+    # Answer the last message again: the previous reply is dropped from the
+    # conversation and the chat log first, and the message isn't logged twice.
+    regenerate: bool = False
+    # Leave no trace: nothing committed to the conversation, nothing logged.
+    # For the eval harness (scripts/eval.py); tools still really run.
+    ephemeral: bool = False
 
 
 class MaxIterationsRequest(BaseModel):
@@ -41,3 +47,24 @@ class HeartbeatRequest(BaseModel):
 class HeartbeatAnswerRequest(BaseModel):
     # True applies the agent's pending request, False dismisses it.
     apply: bool
+
+
+class FeedbackRequest(BaseModel):
+    rating: Literal["up", "down"]
+    # The reply being rated, and the message it answered.
+    text: str = Field(min_length=1)
+    prompt: str = ""
+    note: str = ""
+
+
+class MemoryTextRequest(BaseModel):
+    text: str = Field(min_length=1)
+
+
+class CoreMemoryRequest(BaseModel):
+    # Empty is allowed: it clears core memory.
+    text: str
+
+
+class ApprovalDecision(BaseModel):
+    approve: bool

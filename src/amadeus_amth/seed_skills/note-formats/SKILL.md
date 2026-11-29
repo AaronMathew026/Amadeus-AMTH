@@ -12,7 +12,7 @@ dated and consistent.
 
 - File names: `YYYY-MM-DD_short-slug.md`, lowercase, hyphens, no spaces.
   Undated reference notes (a guide, a glossary) drop the date.
-- Before creating a folder, look at what already exists (`read_directory`,
+- Before creating a folder, look at what already exists (`list_files`,
   `grep_files`) and file next to similar notes. Never create a second home
   for the same kind of thing.
 - One topic per file. If a note grows past a few screens, split it and link

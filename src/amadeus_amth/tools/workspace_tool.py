@@ -86,16 +86,31 @@ def _safe_path(path: str, *, follow: bool = True) -> Path:
     return full
 
 
+
+# A file read goes straight into the context window; a huge one would push the
+# conversation out. Past this the agent is told how much is left.
+MAX_READ_CHARS = 60_000
+# How many entries list_files returns before asking for a narrower path.
+MAX_LIST_ENTRIES = 400
+
+
 @_tool
 def read_file(path: str) -> str:
     """Read a file from the workspace and return its contents as a string."""
     print(f"[workspace] read_file: '{path}'")
     full = _safe_path(path)
     if not full.exists():
-        return f"Error: '{full}' does not exist."
+        return f"Error: '{path}' does not exist."
     if full.is_dir():
-        return f"Error: '{full}' is a directory, not a file."
-    return full.read_text(encoding="utf-8")
+        return f"Error: '{path}' is a directory; use list_files to see inside it."
+    text = full.read_text(encoding="utf-8")
+    if len(text) > MAX_READ_CHARS:
+        return (
+            text[:MAX_READ_CHARS]
+            + f"\n[file continues: {len(text) - MAX_READ_CHARS} more characters. "
+            "Use grep_files to find the part you need.]"
+        )
+    return text
 
 
 @_tool
@@ -109,31 +124,58 @@ def write_file(path: str, content: str) -> str:
 
 
 @_tool
-def list_files(path: str = ".") -> str:
-    """List all files in the given directory, traversing subdirectories recursively,
-    and return them as POSIX-style relative paths. Symlinked directories are not
-    descended into."""
-    print(f"[workspace] list_files: '{path}'")
+def list_files(path: str = ".", recursive: bool = False, pattern: str = "") -> str:
+    """What is at `path`: a directory's entries (or, recursively, every file
+    under it), optionally only names matching a glob. Also answers "does this
+    exist?" — a missing path says so, and a file reports its size."""
+    print(f"[workspace] list_files: '{path}' (recursive={recursive}, pattern={pattern!r})")
     root = _safe_path(path)
-    if not root.exists() or not root.is_dir():
-        return f"Error: '{path}' is not a valid directory."
-    matches = [p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()]
-    return "\n".join(matches) if matches else "No files found."
+    if not _exists(root):
+        return f"'{path}' does not exist."
+    if not root.is_dir():
+        return f"'{path}' is a file ({root.stat().st_size} bytes)."
+
+    if recursive:
+        found = sorted(p for p in root.rglob(pattern or "*") if p.is_file())
+        entries = [p.relative_to(root).as_posix() for p in found]
+    else:
+        children = sorted(root.glob(pattern) if pattern else root.iterdir(),
+                          key=lambda p: (not p.is_dir(), p.name.lower()))
+        entries = []
+        for p in children:
+            # Tested first: a link to a directory is also is_dir().
+            if p.is_symlink():
+                entries.append(f"{p.name} -> (link)")
+            elif p.is_dir():
+                entries.append(f"{p.name}/")
+            else:
+                entries.append(p.name)
+    if not entries:
+        return f"Nothing in '{path}'{f' matches {pattern!r}' if pattern else ''}."
+    if len(entries) > MAX_LIST_ENTRIES:
+        cut = len(entries) - MAX_LIST_ENTRIES
+        entries = entries[:MAX_LIST_ENTRIES] + [f"[… {cut} more: narrow the path or pattern]"]
+    return "\n".join(entries)
 
 
 @_tool
-def edit_file(path: str, old_string: str, new_string: str) -> str:
+def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
     """Edit a file by replacing old_string with new_string."""
     print(f"[workspace] edit_file: '{path}'")
     full = _safe_path(path)
     if not full.exists():
-        return f"Error: '{full}' does not exist."
+        return f"Error: '{path}' does not exist."
     content = full.read_text(encoding="utf-8")
-    if old_string not in content:
-        return f"Error: The string to replace was not found in '{full}'."
-
+    count = content.count(old_string) if old_string else 0
+    if count == 0:
+        return f"Error: the text to replace was not found in '{path}'. Read the file and copy it exactly."
+    if count > 1 and not replace_all:
+        return (
+            f"Error: that text appears {count} times in '{path}'. Include more of "
+            "the surrounding lines so it is unique, or set replace_all to true."
+        )
     full.write_text(content.replace(old_string, new_string), encoding="utf-8")
-    return f"Successfully replaced occurrences in '{full}'."
+    return f"Replaced {count} occurrence{'s' if count > 1 else ''} in '{path}'."
 
 
 @_tool
@@ -143,14 +185,14 @@ def delete_file(path: str) -> str:
     print(f"[workspace] delete_file: '{path}'")
     full = _safe_path(path, follow=False)
     if not _exists(full):
-        return f"Error: '{full}' does not exist."
+        return f"Error: '{path}' does not exist."
     # unlink() on a symlink removes the link whether it points at a file or a
     # directory; only a real directory should ever reach rmtree.
     if full.is_symlink() or full.is_file():
         full.unlink()
-        return f"Successfully deleted '{full}'."
+        return f"Deleted '{path}'."
     shutil.rmtree(full)
-    return f"Successfully deleted directory '{full}'."
+    return f"Deleted the directory '{path}' and everything in it."
 
 
 @_tool
@@ -160,44 +202,10 @@ def move_file(source_path: str, destination_path: str) -> str:
     src = _safe_path(source_path, follow=False)
     dst = _safe_path(destination_path, follow=False)
     if not _exists(src):
-        return f"Error: Source '{src}' does not exist."
+        return f"Error: '{source_path}' does not exist."
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dst))
-    return f"Successfully moved '{src}' to '{dst}'."
-
-
-@_tool
-def read_directory(path: str = ".") -> str:
-    """List files and directories in the given directory (non-recursive)."""
-    print(f"[workspace] read_directory: '{path}'")
-    root = _safe_path(path)
-    if not root.exists() or not root.is_dir():
-        return f"Error: '{path}' is not a valid directory."
-    items = []
-    for p in root.iterdir():
-        # Tested first: a link to a directory is also is_dir().
-        kind = "LINK" if p.is_symlink() else "DIR " if p.is_dir() else "FILE"
-        items.append(f"[{kind}] {p.name}")
-    return "\n".join(items) if items else "Directory is empty."
-
-
-@_tool
-def file_exists(path: str) -> str:
-    """Check if a file or directory exists."""
-    print(f"[workspace] file_exists: '{path}'")
-    return "True" if _exists(_safe_path(path, follow=False)) else "False"
-
-
-@_tool
-def search_files(query: str, path: str = ".") -> str:
-    """Search for files matching a glob pattern. Symlinked directories are not
-    descended into. Matching is case-sensitive on Linux and macOS."""
-    print(f"[workspace] search_files: '{query}' in '{path}'")
-    root = _safe_path(path)
-    if not root.exists() or not root.is_dir():
-        return f"Error: '{path}' is not a valid directory."
-    matches = [p.relative_to(root).as_posix() for p in root.rglob(query)]
-    return "\n".join(matches) if matches else f"No files matched '{query}'."
+    return f"Moved '{source_path}' to '{destination_path}'."
 
 
 # Enough to find things without one broad pattern flooding the context.
@@ -236,30 +244,44 @@ def grep_files(pattern: str, path: str = ".", glob: str = "*", ignore_case: bool
     return "\n".join(matches) if matches else f"No lines matched '{pattern}'."
 
 
-@_tool
-def create_directory(path: str) -> str:
-    """Create a new directory."""
-    print(f"[workspace] create_directory: '{path}'")
-    full = _safe_path(path)
-    if _exists(full):
-        return f"Error: '{full}' already exists."
-    full.mkdir(parents=True)
-    return f"Successfully created directory '{full}'."
+# ---- old names ----
+# The toolset used to carry read_directory, file_exists, search_files and
+# create_directory beside list_files. Eleven overlapping file tools made a
+# mid-sized model hesitate between them, so they were folded into list_files
+# (and write_file, which creates folders). They stay callable, unadvertised,
+# because playbooks and old conversations still name them.
 
+def _read_directory(path: str = ".") -> str:
+    return list_files(path)
+
+
+def _file_exists(path: str) -> str:
+    return "True" if _exists(_safe_path(path, follow=False)) else "False"
+
+
+def _search_files(query: str, path: str = ".") -> str:
+    return list_files(path, recursive=True, pattern=query)
+
+
+@_tool
+def _create_directory(path: str) -> str:
+    full = _safe_path(path)
+    full.mkdir(parents=True, exist_ok=True)
+    return f"Directory '{path}' is there."
+
+
+_PATH = "Relative paths resolve from the workspace root; paths outside the workspace are refused."
 
 SCHEMAS = [
     {
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Reads the content of a file and returns it as a string.",
+            "description": "Reads a text file and returns its content.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path to the file. Relative paths resolve from the workspace root; paths outside the workspace are refused.",
-                    }
+                    "path": {"type": "string", "description": f"Path to the file. {_PATH}"}
                 },
                 "required": ["path"],
             },
@@ -269,18 +291,12 @@ SCHEMAS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Writes content to a file, creating any missing directories.",
+            "description": "Writes a whole file, replacing it if it exists and creating any missing folders.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path to the file. Relative paths resolve from the workspace root; paths outside the workspace are refused.",
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "The full text content to write to the file.",
-                    },
+                    "path": {"type": "string", "description": f"Path to the file. {_PATH}"},
+                    "content": {"type": "string", "description": "The full text content to write."},
                 },
                 "required": ["path", "content"],
             },
@@ -289,49 +305,21 @@ SCHEMAS = [
     {
         "type": "function",
         "function": {
-            "name": "list_files",
+            "name": "edit_file",
             "description": (
-                "Lists all files in a directory, traversing subdirectories "
-                "recursively, and returns them as relative paths."
+                "Changes part of a file by replacing an exact piece of text. The "
+                "text must appear once, unless replace_all is set."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": (
-                            "Path to the directory. Relative paths resolve from the workspace root; paths outside the workspace are refused. "
-                            "Omit for the workspace root."
-                        ),
-                    }
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "edit_file",
-            "description": "Edits a file by replacing an exact string with a new string.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path to the file. Relative paths resolve from the workspace root; paths outside the workspace are refused.",
-                    },
+                    "path": {"type": "string", "description": f"Path to the file. {_PATH}"},
                     "old_string": {
                         "type": "string",
-                        "description": (
-                            "The exact string to find and replace. Must match "
-                            "exactly, including whitespace."
-                        ),
+                        "description": "The exact text to replace, whitespace included. Include enough to be unique.",
                     },
-                    "new_string": {
-                        "type": "string",
-                        "description": "The string to replace the old string with.",
-                    },
+                    "new_string": {"type": "string", "description": "What to put in its place."},
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence. Defaults to false."},
                 },
                 "required": ["path", "old_string", "new_string"],
             },
@@ -340,105 +328,20 @@ SCHEMAS = [
     {
         "type": "function",
         "function": {
-            "name": "delete_file",
-            "description": "Deletes a file or directory.",
+            "name": "list_files",
+            "description": (
+                "Shows what's in a folder (folders end in '/'), or with recursive "
+                "every file under it. Filter names with a glob pattern. Also the "
+                "way to check whether a path exists."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": (
-                            "Path to the file or directory to delete. Relative paths resolve from the workspace root; paths outside the workspace are refused."
-                        ),
-                    }
-                },
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "move_file",
-            "description": "Moves or renames a file or directory.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "source_path": {
-                        "type": "string",
-                        "description": (
-                            "Path to the source file or directory. Relative paths resolve from the workspace root; paths outside the workspace are refused."
-                        ),
-                    },
-                    "destination_path": {
-                        "type": "string",
-                        "description": "Path to the destination. Relative paths resolve from the workspace root; paths outside the workspace are refused.",
-                    },
-                },
-                "required": ["source_path", "destination_path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_directory",
-            "description": "Lists files and directories in the given directory (non-recursive).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": (
-                            "Path to the directory. Relative paths resolve from the workspace root; paths outside the workspace are refused. "
-                            "Omit for the workspace root."
-                        ),
-                    }
+                    "path": {"type": "string", "description": f"Folder (or file) to look at. {_PATH} Omit for the workspace root."},
+                    "recursive": {"type": "boolean", "description": "List every file in every subfolder. Defaults to false."},
+                    "pattern": {"type": "string", "description": "Only names matching this glob, e.g. '*.md' or '2026-11-*'."},
                 },
                 "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "file_exists",
-            "description": "Checks if a file or directory exists at the given path.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path to check. Relative paths resolve from the workspace root; paths outside the workspace are refused.",
-                    }
-                },
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_files",
-            "description": "Searches for files matching a glob pattern recursively.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": (
-                            "The glob pattern to search for (e.g., '*.py', 'test_*')."
-                        ),
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": (
-                            "Path to the directory to search in. Relative paths resolve from the workspace root; paths outside the workspace are refused. "
-                            "Omit for the workspace root."
-                        ),
-                    },
-                },
-                "required": ["query"],
             },
         },
     },
@@ -448,31 +351,16 @@ SCHEMAS = [
             "name": "grep_files",
             "description": (
                 "Searches inside files for a regular expression and returns the "
-                "matching lines as 'path:line: text'. Use it to find notes, "
-                "plans or code by what they say; search_files matches names only."
+                "matching lines as 'path:line: text'. Use it to find notes, plans "
+                "or code by what they say; list_files matches names only."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "pattern": {
-                        "type": "string",
-                        "description": "A regular expression, e.g. 'deadline|due' or 'TODO.*urgent'.",
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": (
-                            "Directory to search. Relative paths resolve from the workspace root; paths outside the workspace are refused. "
-                            "Omit for the workspace root."
-                        ),
-                    },
-                    "glob": {
-                        "type": "string",
-                        "description": "Only files whose names match this glob, e.g. '*.md'. Defaults to every file.",
-                    },
-                    "ignore_case": {
-                        "type": "boolean",
-                        "description": "Match regardless of case. Defaults to true.",
-                    },
+                    "pattern": {"type": "string", "description": "A regular expression, e.g. 'deadline|due' or 'TODO.*urgent'."},
+                    "path": {"type": "string", "description": f"Folder to search. {_PATH} Omit for the workspace root."},
+                    "glob": {"type": "string", "description": "Only files whose names match this glob, e.g. '*.md'. Defaults to every file."},
+                    "ignore_case": {"type": "boolean", "description": "Match regardless of case. Defaults to true."},
                 },
                 "required": ["pattern"],
             },
@@ -481,17 +369,27 @@ SCHEMAS = [
     {
         "type": "function",
         "function": {
-            "name": "create_directory",
-            "description": (
-                "Creates a new directory, including any necessary parent directories."
-            ),
+            "name": "move_file",
+            "description": "Moves or renames a file or folder.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path to the directory to create. Relative paths resolve from the workspace root; paths outside the workspace are refused.",
-                    }
+                    "source_path": {"type": "string", "description": f"What to move. {_PATH}"},
+                    "destination_path": {"type": "string", "description": f"Where it goes. {_PATH}"},
+                },
+                "required": ["source_path", "destination_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_file",
+            "description": "Deletes a file, or a folder with everything in it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": f"What to delete. {_PATH}"}
                 },
                 "required": ["path"],
             },
@@ -503,13 +401,14 @@ SCHEMAS = [
 FUNCTIONS = {
     "read_file": read_file,
     "write_file": write_file,
-    "list_files": list_files,
     "edit_file": edit_file,
-    "delete_file": delete_file,
-    "move_file": move_file,
-    "read_directory": read_directory,
-    "file_exists": file_exists,
-    "search_files": search_files,
+    "list_files": list_files,
     "grep_files": grep_files,
-    "create_directory": create_directory,
+    "move_file": move_file,
+    "delete_file": delete_file,
+    # unadvertised old names (see above)
+    "read_directory": _read_directory,
+    "file_exists": _tool(_file_exists),
+    "search_files": _search_files,
+    "create_directory": _create_directory,
 }

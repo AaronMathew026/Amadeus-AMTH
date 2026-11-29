@@ -9,14 +9,25 @@ brief, the Sunday digest), or the send_message tool hands it a message, and it
   * is pushed to the user's phone through ntfy when no client is listening
     (or always, for routines), so it is never sent into an empty room.
 
+A heartbeat runs on a throwaway context (agent.chat(commit=False)), so the
+messages it sent would otherwise never reach the agent's conversation memory
+and a reply to "how did the interview go?" would arrive out of nowhere.
+While `collecting` holds a list, every post is also appended to it; the
+heartbeat sets one around each run and commits what was sent.
+
 Tools run in worker threads, so everything here that touches the event loop
-goes through call_soon_threadsafe.
+goes through call_soon_threadsafe. Context variables are copied into those
+threads, and the list inside is shared, so a post from a tool lands in the
+heartbeat's list.
 """
 
 import asyncio
+from contextvars import ContextVar
 from datetime import datetime
 
 from . import chat_log
+from .clock import local_now
+from .persona import persona_name
 from .tools import ntfy_tool
 
 # ntfy shows a notification, not a document: long messages are cut and the
@@ -28,6 +39,9 @@ _loop: asyncio.AbstractEventLoop | None = None
 
 # When Amadeus last reached out, so a heartbeat can tell how recently it did.
 last_posted_at: datetime | None = None
+
+# See the module docstring: [(time, text), ...] for the run collecting.
+collecting: ContextVar[list | None] = ContextVar("outreach_collecting", default=None)
 
 
 def subscribe() -> asyncio.Queue:
@@ -70,7 +84,10 @@ def post(text: str, push: bool = False, urgent: bool = False) -> str:
         return "Nothing sent: the message was empty."
 
     chat_log.append_log("Amadeus", f"{chat_log.PROACTIVE_MARK} {text}")
-    last_posted_at = datetime.now()
+    last_posted_at = local_now()
+    sink = collecting.get()
+    if sink is not None:
+        sink.append((last_posted_at, text))
     shown = listening()
     broadcast({"type": "message", "text": text, "time": f"{last_posted_at:%H:%M}"})
 
@@ -79,7 +96,7 @@ def post(text: str, push: bool = False, urgent: bool = False) -> str:
         body = text if len(text) <= NTFY_CHARS else text[:NTFY_CHARS] + "… (the rest is in the chat)"
         result = ntfy_tool.send_ntfy(
             body,
-            title="Amadeus",
+            title=persona_name(),
             priority="high" if urgent else "default",
             tags="speech_balloon",
         )

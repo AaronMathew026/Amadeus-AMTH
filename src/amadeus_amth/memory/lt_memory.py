@@ -36,21 +36,45 @@ class Memory:
     text: str
     saved: str          # ISO timestamp of the first save
     similarity: float   # to the query that found it; 1.0 is identical
+    updated: str = ""   # ISO timestamp of the last rewrite, if any
 
 
-def format_memories(memories: list[Memory]) -> str:
-    """Memories as the bullet list the model reads, each with its date."""
-    return "\n".join(f"- {m.text} (saved {m.saved[:10]})" for m in memories)
+# How much of an id the model and the dashboard are shown; enough to be unique
+# in a personal store, short enough not to clutter the context.
+SHORT_ID = 8
+
+
+def format_memories(memories: list[Memory], ids: bool = False) -> str:
+    """Memories as the bullet list the model reads, each with its date (and,
+    for the retrieve tool, the id forget_memory takes)."""
+    return "\n".join(
+        f"- {f'[{m.id[:SHORT_ID]}] ' if ids else ''}{m.text} (saved {m.saved[:10]})"
+        for m in memories
+    )
+
+
+# The store lives next to this file unless AMADEUS_MEMORY_DIR moves it (a
+# Docker volume, or a scratch directory for the tests).
+DEFAULT_PATH = os.getenv("AMADEUS_MEMORY_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "semantic_memory"
+)
 
 
 class LongTermMemory:
-    def __init__(self):
-        self.client = ollama.Client(host="http://localhost:11434")
-        self.chroma_client = chromadb.PersistentClient(path=os.path.dirname(os.path.abspath(__file__)) + "/semantic_memory")
+    def __init__(self, path: str | None = None, embed_fn=None):
+        # No host argument: ollama.Client reads OLLAMA_HOST like every other
+        # client in the app, so the embeddings follow the chat model into a
+        # container instead of always knocking on localhost.
+        self.client = ollama.Client()
+        self.chroma_client = chromadb.PersistentClient(path=path or DEFAULT_PATH)
         self.collection = self.chroma_client.get_or_create_collection("amadeus_memory")
+        # Tests swap the embedding model for a deterministic function.
+        self._embed_fn = embed_fn
 
     def embed(self, text):
         """Return the embedding vector for a single piece of text, or None on failure."""
+        if self._embed_fn is not None:
+            return self._embed_fn(text)
         try:
             # keep_alive stops Ollama unloading bge-m3 after the default 5
             # minutes, which made the first message after a pause pay a model load.
@@ -134,3 +158,66 @@ class LongTermMemory:
         except Exception as e:
             print(f"Error during memory retrieval: {e}")
             return None
+
+    # ---- browsing and correcting (the dashboard and forget_memory) ----
+
+    def list_all(self) -> list[Memory]:
+        """Every memory, newest first."""
+        if self.count() == 0:
+            return []
+        results = self.collection.get(include=["documents", "metadatas"])
+        memories = [
+            Memory(
+                id=memory_id, text=text,
+                saved=(metadata or {}).get("created_at", ""),
+                updated=(metadata or {}).get("updated_at", ""),
+                similarity=1.0,
+            )
+            for memory_id, text, metadata in zip(results["ids"], results["documents"], results["metadatas"])
+        ]
+        return sorted(memories, key=lambda m: m.updated or m.saved, reverse=True)
+
+    def resolve(self, memory_id: str) -> str | None:
+        """The full id for an id or a unique prefix of one."""
+        memory_id = memory_id.strip().strip("[]")
+        if not memory_id:
+            return None
+        ids = self.collection.get(include=[])["ids"]
+        if memory_id in ids:
+            return memory_id
+        matches = [i for i in ids if i.startswith(memory_id)]
+        return matches[0] if len(matches) == 1 else None
+
+    def get(self, memory_id: str) -> Memory | None:
+        full = self.resolve(memory_id)
+        if full is None:
+            return None
+        result = self.collection.get(ids=[full], include=["documents", "metadatas"])
+        metadata = (result["metadatas"] or [{}])[0] or {}
+        return Memory(full, result["documents"][0], metadata.get("created_at", ""), 1.0, metadata.get("updated_at", ""))
+
+    def delete(self, memory_id: str) -> Memory | None:
+        """Forget a memory; returns what it said, or None if there's no such id."""
+        memory = self.get(memory_id)
+        if memory is None:
+            return None
+        self.collection.delete(ids=[memory.id])
+        print(f"Memory deleted: {memory.id}")
+        return memory
+
+    def update(self, memory_id: str, text: str) -> Memory | None:
+        """Rewrite a memory in place (re-embedded). None if there's no such id
+        or the embedding failed."""
+        memory = self.get(memory_id)
+        text = text.strip()
+        if memory is None or not text:
+            return None
+        vector = self.embed(text)
+        if vector is None:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        self.collection.update(
+            ids=[memory.id], embeddings=[vector], documents=[text],
+            metadatas=[{"created_at": memory.saved or now, "updated_at": now}],
+        )
+        return Memory(memory.id, text, memory.saved, 1.0, now)

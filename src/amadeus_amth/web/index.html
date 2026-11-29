@@ -21,7 +21,7 @@
   <aside class="side">
     <div class="brand">
       <img src="icon.svg" alt="">
-      <div><b>AMADEUS</b><small>AMTH // CONSOLE</small></div>
+      <div><b id="brand-name">AMADEUS</b><small>AMTH // CONSOLE</small></div>
     </div>
 
     <div class="status" id="status"><i></i><span id="status-text">Connecting…</span></div>
@@ -41,6 +41,11 @@
 
     <div class="grow"></div>
 
+    <button type="button" class="tool-btn" id="history-btn" aria-label="History" aria-haspopup="dialog" aria-expanded="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
+      <span>History</span>
+    </button>
+
     <a class="tool-btn" href="dashboard.html" aria-label="Dashboard">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9"/><rect x="14" y="3" width="7" height="5"/><rect x="14" y="12" width="7" height="9"/><rect x="3" y="16" width="7" height="5"/></svg>
       <span>Dashboard</span>
@@ -57,12 +62,12 @@
 
     <main id="log" aria-live="polite">
       <div class="empty" id="empty">
-        <h2>Amadeus online</h2>
+        <h2 id="empty-title">Amadeus online</h2>
         <p>Awaiting input. Type below, drop a file anywhere, or start from a prompt:</p>
         <div class="chips">
-          <button type="button" class="chip">What can you do?</button>
+          <button type="button" class="chip">What's on my plate today?</button>
           <button type="button" class="chip">What do you remember about me?</button>
-          <button type="button" class="chip">Help me plan my day</button>
+          <button type="button" class="chip">Help me plan my week</button>
         </div>
       </div>
     </main>
@@ -71,12 +76,21 @@
       <div id="files"></div>
       <div class="bar">
         <input type="file" id="file-input" multiple hidden>
+        <select id="mode-pill" aria-label="Chat mode" title="Who answers your next message">
+          <option value="full">Agent</option>
+          <option value="research">Research</option>
+          <option value="deepthink">DeepThink</option>
+          <option value="terminal">Terminal</option>
+        </select>
         <textarea id="msg" rows="1" placeholder="Message Amadeus…" autocomplete="off" enterkeyhint="send"></textarea>
         <button type="button" id="attach" aria-label="Attach files">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/></svg>
         </button>
         <button id="send" aria-label="Send" disabled>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+        </button>
+        <button type="button" id="stop" aria-label="Stop the reply" title="Stop" hidden>
+          <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>
         </button>
       </div>
       <p class="hint"><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline · drop files anywhere</p>
@@ -201,6 +215,26 @@
   </div>
 
   <p class="panel-foot">Server settings apply to the running process and reset when it restarts, except the heartbeat, which is saved. Voice and face are saved in this browser.</p>
+</aside>
+
+<aside class="panel" id="history-panel" role="dialog" aria-modal="true" aria-labelledby="history-title" hidden>
+  <div class="panel-head">
+    <h2 id="history-title">History</h2>
+    <button type="button" class="icon-btn" id="history-close" aria-label="Close history">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+  <div class="panel-body">
+    <section class="field">
+      <label for="history-q">Search</label>
+      <input type="search" id="history-q" placeholder="Search every conversation…" autocomplete="off">
+      <ul class="history-list" id="history-results" hidden></ul>
+    </section>
+    <section class="field">
+      <label id="days-label">Days</label>
+      <ul class="history-list" id="history-days" aria-labelledby="days-label"></ul>
+    </section>
+  </div>
 </aside>
 
 <audio id="voice-player" preload="none"></audio>

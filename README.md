@@ -11,16 +11,25 @@ while you're away, and messages you first when something is worth saying.
 src/amadeus_amth/
   __init__.py             main() — the uvicorn launcher behind the console script
   __main__.py             python -m amadeus_amth
-  app.py                  FastAPI app: chat, settings, SSE event stream,
-                          dashboard data, and the web client mount
+  app.py                  FastAPI app: sign-in and the cross-site guard, chat
+                          (streamed, stoppable, regenerable), settings, SSE
+                          event stream, history, memory editing, approvals,
+                          feedback, dashboard data, and the web client mount
   agent.py                Amadeus — the model turn/tool-call loop and the chat
                           modes; streams every turn, and re-reads the persona
                           files before every run
-  heartbeat.py            the heartbeat loop: beats, routines (morning brief,
-                          weekly digest) and sleep-time consolidation
+  heartbeat.py            the heartbeat loop: beats (with a cheap pre-check),
+                          follow-ups, routines (morning brief, weekly digest)
+                          and sleep-time consolidation
   outreach.py             messages Amadeus sends first: chat log, live web
                           clients, phone push
-  chat_log.py             the daily chat log the UI and heartbeat read
+  chat_log.py             the daily chat log the UI, heartbeat and history read
+  clock.py                the user's clock: timezone, quiet hours
+  persona.py              the persona files, and the name IDENTITY.md gives
+  followups.py            check-ins the agent schedules for itself
+  approvals.py            risky terminal commands waiting for the user's OK
+  feedback.py             👍 / 👎 on replies
+  speech.py               the voice-friendly version of a reply
   deepthink.py            DeepThink: parallel drafts, a judge, a retry
   skills.py               the skills index; seeds workspace/skills
   seed_skills/            the playbooks shipped with the code (SKILL.md files)
@@ -32,21 +41,26 @@ src/amadeus_amth/
   memory/sleep_time.py    sleep-time memory consolidation
   memory/semantic_memory/ ChromaDB's persistence directory (generated at
                           runtime, not source)
-  tools/workspace_tool.py file tools (incl. grep_files), confined to the
-                          workspace root
+  tools/workspace_tool.py file tools (read, write, edit, list, grep, move,
+                          delete), confined to the workspace root
   tools/terminal_linux.py shell tools: one-shot commands and persistent
-                          sessions, gated by ACCESS_LEVEL
+                          sessions, gated by ACCESS_LEVEL and approvals
   tools/tmux.py           the sessions as tmux sessions, when tmux is
                           installed (tmux_bashrc.sh is their rcfile)
-  tools/memory_tool.py    save_memory / retrieve_memory
+  tools/memory_tool.py    save_memory / retrieve_memory / forget_memory
   tools/message_tool.py   send_message — message the user first
+  tools/followup_tool.py  add_followup / resolve_followup
+  tools/ask_tool.py       ask_user — a question with buttons
   tools/heartbeat_tool.py set_heartbeat / wake_me_in — the agent paces itself
   tools/web_tool.py       web_search (SearXNG) and web_fetch
   tools/calendar_tool.py  calendar_events — read-only, via the gog CLI
-  tools/ntfy_tool.py      send_ntfy — phone push notifications
+  tools/ntfy_tool.py      the ntfy client outreach.py pushes through (not a
+                          tool the model gets)
   web/                    the web chat client (index.html, PWA manifest, icon)
                           and the dashboard (dashboard.html)
 scripts/basic_chat.py     interactive REPL chat client against a running instance
+scripts/eval.py           scores a running instance on evals/cases.json
+tests/                    pytest suite (no model or network needed)
 workspace/                the agent's own space (persona files, notes, chat
                           logs, core memory, skills; runtime content, not source)
 ```
@@ -68,7 +82,8 @@ uv sync
 ```
 
 Create a `.env` next to `pyproject.toml` (there is no checked-in example) and
-fill in `BASE_MODEL` at minimum. Everything else is optional; see
+fill in `BASE_MODEL` at minimum, and `AMADEUS_TOKEN` unless the port is only
+reachable by you (see [Security](#security)). Everything else is optional; see
 [Configuration](#configuration).
 
 ## Run
@@ -83,14 +98,24 @@ Serves on `http://127.0.0.2:8000`:
   routes
 * `GET /dashboard.html` — the dashboard (below)
 * `GET /health` — liveness check
-* `POST /chat` — takes `{"message": "..."}` and returns `{"response": "..."}`
+* `POST /chat` — takes `{"message": "..."}` and returns `{"response": "...",
+  "options": [...]}`
 * `POST /chat/stream` — the same exchange as Server-Sent Events, sent as it
-  happens: `delta`, `replace`, `tools` and `status` while the reply is
-  written, then `done` with the finished reply. The web UI uses this one.
-  Send `Accept: text/event-stream`; without it the events come as NDJSON
-  (one JSON object per line), the format older cached copies of the UI read.
+  happens: `start` (the exchange id), `delta`, `replace`, `tools` and
+  `tool_result` (for the tool cards), `approval`, `options` and `status`
+  while the reply is written, then `done` with the finished reply (or
+  `stopped`). The web UI uses this one. Send `Accept: text/event-stream`;
+  without it the events come as NDJSON (one JSON object per line), the format
+  older cached copies of the UI read. `regenerate: true` answers the last
+  message again; `ephemeral: true` leaves no trace (the eval harness).
+* `POST /chat/<id>/cancel` — the stop button
 * `GET /events` — Server-Sent Events for everything the server says unasked:
   proactive messages, settings changes, finished beats
+* `GET /history?day=YYYY-MM-DD`, `/history/days`, `/history/search?q=` —
+  past conversations
+* `/memory/long-term[/<id>]`, `PUT /memory/core`, `/followups/<id>`,
+  `/approvals[/<id>]`, `POST /feedback` — what the dashboard and the chat's
+  buttons call
 
 A reply never waits for its voice: the clip is generated in the background,
 and `GET /voice/<id>.mp3` holds the request until it is ready.
@@ -102,15 +127,42 @@ terminal instead:
 uv run python scripts/basic_chat.py
 ```
 
-— an interactive loop: type a message, get a reply, Ctrl-C to exit.
+— an interactive loop: type a message, get a reply, Ctrl-C to exit. It sends
+`AMADEUS_TOKEN` when set; `AMADEUS_URL` points it at another server.
+
+## Security
+
+The agent can run shell commands, so the API is guarded:
+
+* **`AMADEUS_TOKEN`** — a shared secret. When set, everything except
+  `/health` and `/login` needs it: scripts send `Authorization: Bearer
+  <token>`, and the browser signs in once at `/login`, which sets a
+  long-lived HttpOnly cookie (so the PWA, the event stream and the voice
+  clips work too). Unset, the server logs a warning at startup.
+* **Cross-site requests are refused**, token or not: a POST, PUT or DELETE
+  whose `Origin` is neither the server itself nor listed in
+  `AMADEUS_ALLOWED_ORIGINS` gets a 403, so no other web page open in your
+  browser can drive the agent. CORS is only switched on for the listed
+  origins.
 
 ## Persona
 
-`IDENTITY.md`, `SOUL.md` and `USER.md` in the workspace say who Amadeus is
+`IDENTITY.md`, `SOUL.md` and `USER.md` in the workspace say who the agent is
 and who it works for. They are checked when the agent starts (the console
-logs which loaded) and re-read at the start of every run: each chat,
-heartbeat beat, routine and memory consolidation. An edit lands without a
-restart. While any of them is missing, the agent asks the user to fill it in.
+logs which loaded, and from where) and re-read at the start of every run:
+each chat, heartbeat beat, routine and memory consolidation. An edit lands
+without a restart. While any of them is missing, the agent asks the user to
+fill it in.
+
+The agent's name comes from the `Name:` line in `IDENTITY.md`; nothing else
+hardcodes it. The default system prompt names no one, and the web UI, the
+dashboard, the sign-in page and phone notifications all take the persona's
+name (falling back to "Amadeus"). A `SYSTEM_PROMPT` in `.env` replaces the
+default; keep names out of it, or it will argue with `IDENTITY.md`.
+
+The persona files set the voice; the built-in conversation style sets length
+and shape. Persona quirks (an emoji, a catchphrase) are treated as seasoning
+rather than a checklist on every message.
 
 ## Interim messages
 
@@ -136,13 +188,38 @@ Overnight (`QUIET_HOURS`, default `23-7`) only messages the agent marks
 urgent get through. Replies themselves are written like texts: the one thing
 that matters first, the details on request.
 
+## Follow-ups
+
+When the user mentions something with a time attached ("interview Thursday at
+2"), the agent schedules a check-in with `add_followup`. They are kept in
+`workspace/state/followups.json` and listed, with their ids, in the system
+prompt. The heartbeat wakes when one falls due (or when quiet hours end, if
+it fell due overnight), hands it to that beat, and marks it raised so it
+isn't repeated beat after beat. The agent closes or moves it with
+`resolve_followup`. The dashboard lists them and can drop one.
+
 ## Heartbeat
 
-While the server runs, `heartbeat.py` wakes the agent every
-`HEARTBEAT_MINUTES` (default 60) with the housekeeping prompt and a line of
-context: the time, how long the user has been quiet, and when it last
-reached out. The agent decides for itself whether to tidy up, file
-something in memory, or message the user.
+While the server runs, `heartbeat.py` can wake the agent every
+`HEARTBEAT_MINUTES` (default 60) with the housekeeping prompt and some
+context: the time, how long the user has been quiet, when it last reached
+out, the text of its last few unprompted messages (so it doesn't repeat
+itself), and any follow-ups due. The agent decides for itself whether to
+tidy up, file something in memory, or message the user.
+
+Most beats have nothing to do, so a beat is cheap until it isn't:
+
+* **Quiet hours skip it**, unless the agent booked it with `wake_me_in` (or
+  you pressed "Run a beat now").
+* **A pre-check runs first**: one structured, tool-free call that sees the
+  core memory, open follow-ups and the end of the conversation and answers
+  "worth a full run?". Skipped beats are logged with the reason. A beat
+  with follow-ups due, a booked beat, or one more than six hours after the
+  last full run always runs in full. `BEAT_TRIAGE=0` turns the pre-check off.
+
+Beats and routines run on a copy of the conversation and leave it as it was;
+only the messages they actually sent the user are added to it (as
+`(reached out HH:MM) …`), so a reply to one doesn't arrive out of nowhere.
 
 The pace is adjustable:
 
@@ -176,23 +253,35 @@ within three hours. Either can be run by hand from the dashboard.
 
 Four layers:
 
-* **Short-term** (`memory/str_memory.py`) — a rolling window of the current
-  conversation, condensed when it fills. Each user message is timestamped.
+* **Short-term** (`memory/str_memory.py`) — the current conversation,
+  measured in characters (`STR_MEMORY_CHARS`, default 60,000 ≈ 15k tokens)
+  rather than messages. What is kept of a finished exchange is compacted:
+  tool results and long tool arguments are cut to a preview, reasoning is
+  dropped, and a message with a big attachment inlined keeps its opening.
+  Past the budget, the older part is summarised in the background and the
+  latest exchanges (about a third of the budget) stay word for word. Each
+  user message is timestamped in the user's timezone. On startup it is
+  re-seeded from today's chat log, so a restart doesn't wipe the thread.
 * **Core** (`memory/core_memory.py`) — `workspace/CORE_MEMORY.md`, a short
   note pinned into every system prompt: who the user is right now, what
   they're working towards, upcoming deadlines. The agent edits it with its
   file tools; consolidation rewrites it.
 * **Long-term** (`memory/lt_memory.py`) — durable facts in ChromaDB,
-  embedded with `bge-m3`. Relevant memories (with their dates) are injected
-  ahead of every message, and the agent can save and search through
-  `save_memory` / `retrieve_memory`. A new memory that says nearly the same
-  as an existing one replaces it instead of piling up beside it, and weak
-  matches are dropped from searches.
+  embedded with `bge-m3` (through `OLLAMA_HOST`, like the chat model).
+  Relevant memories (with their dates) are sent with every message but not
+  saved into the conversation, so they don't pile up in context. A short
+  message ("yes, do that") is looked up together with the end of the reply
+  it answers. The agent can save, search and delete through `save_memory` /
+  `retrieve_memory` / `forget_memory`; the dashboard can browse, edit and
+  delete them too. A new memory that says nearly the same as an existing one
+  replaces it instead of piling up beside it, and weak matches are dropped
+  from searches. `AMADEUS_MEMORY_DIR` moves the store.
 * **Sleep-time consolidation** (`memory/sleep_time.py`) — after Letta's
   "Sleep-time Compute": on a beat once the user has been quiet for
   `CONSOLIDATE_AFTER_IDLE_MINUTES` (default 20), one structured model call
-  re-reads the conversation since the last pass, rewrites core memory, and
-  files new durable facts in long-term memory.
+  re-reads the conversation since the last pass, and any 👍 / 👎 given on
+  replies, rewrites core memory (lessons from ratings go under "How they
+  like replies"), and files new durable facts in long-term memory.
 
 ## Skills
 
@@ -224,14 +313,51 @@ lookup, so switching mid-conversation keeps the thread. The choice lives in
 memory like the other server settings and goes back to the full agent on
 restart. The heartbeat and routines always run as the full agent.
 
+## Web UI
+
+* **Mode pill** beside the message box switches the chat mode in one tap.
+* **Stop** replaces the send button while a reply is being written.
+* **Tool cards**: each round of tool calls shows above the reply,
+  collapsed, with its arguments and result.
+* **Buttons for answers**: when the agent asks you to pick (`ask_user`), the
+  options appear under its question; when a command needs approval, an
+  Approve / Deny card does. Either way your answer goes back as a message.
+* **▲ / ▼** on every reply (a thumbs down asks what was off), **↻** on the
+  last one to answer it again, **▶ REPLAY** on the newest few.
+* **History** (sidebar): every day's conversation, read-only, and a search
+  across all of them.
+* Errors are explained in plain words, and a lost session sends you to sign in.
+
 ## Dashboard
 
-`/dashboard.html` (linked from the sidebar) shows the heartbeat and its last
-beat, the routines and when they next run, today's activity, the messages
-Amadeus started, the heartbeat log, memory (long-term count, last
-consolidation, the core memory itself), the skills, and which optional
-connections are configured. It polls rather than listening on `/events`, so
-leaving it open doesn't stop messages reaching the phone.
+`/dashboard.html` (linked from the sidebar) shows the heartbeat (last beat,
+last full run, whether the pre-check is on, quiet hours), the routines and
+when they next run, today's activity, the messages the agent started, the
+heartbeat log, follow-ups (with Drop), commands waiting for approval, reply
+ratings, memory (how full the conversation is, last consolidation, an
+editable core memory, and a browser to edit or delete long-term memories),
+the skills, which optional connections are configured, and the persona
+(name, any missing files, the workspace path). It polls rather than listening
+on `/events`, so leaving it open doesn't stop messages reaching the phone.
+
+## Tests and evals
+
+```sh
+uv run pytest                      # the suite; no model, network or Ollama needed
+uv run python scripts/eval.py      # score a running instance on evals/cases.json
+```
+
+The tests cover the agent loop against a scripted model (what is committed,
+what is sent, `ask_user`, approvals, stop, heartbeats), the heartbeat's
+decisions, memory budgeting and condensing, long-term memory editing, the
+chat log, follow-ups, the terminal approval rules, the file tools and the
+HTTP guard.
+
+The eval harness sends each case with `ephemeral: true` (nothing logged or
+kept) and checks reply length, preambles, Markdown in chat replies, expected
+text and which tools were called. Cases that change state are skipped unless
+`--side-effects` is given. Run it before and after a prompt or model change;
+`--json out.json` keeps the replies to read for tone.
 
 ## Web search
 
@@ -266,6 +392,9 @@ All optional except `BASE_MODEL`:
 | Variable | What it controls |
 | --- | --- |
 | `BASE_MODEL` | the Ollama chat model |
+| `AMADEUS_TOKEN` | the access token for the API and the sign-in page; unset, the API is open |
+| `AMADEUS_ALLOWED_ORIGINS` | comma-separated origins allowed to call the API cross-site (CORS); empty, only the server's own pages |
+| `OLLAMA_HOST` | where Ollama is, for chat and embeddings alike (default `http://localhost:11434`) |
 | `TERMINAL_MODEL` | the terminal chat mode's model (default `beam:cloud`) |
 | `RESEARCH_MODEL` | Research mode's model (default `BASE_MODEL`) |
 | `DEEPTHINK_MODEL` | DeepThink's model (default `BASE_MODEL`) |
@@ -279,6 +408,10 @@ All optional except `BASE_MODEL`:
 | `WEEKLY_DIGEST_TIME` | `HH:MM` on Sundays for the weekly digest (default `18:00`) |
 | `QUIET_HOURS` | e.g. `23-7`; only urgent messages get through. Blank turns it off |
 | `CONSOLIDATE_AFTER_IDLE_MINUTES` | quiet time before memory consolidation (default 20) |
+| `BEAT_TRIAGE` | `0` runs every beat in full instead of pre-checking it (default on) |
+| `STR_MEMORY_CHARS` | the conversation's size budget in characters (default 60000) |
+| `AMADEUS_MEMORY_DIR` | relocates the long-term memory store |
+| `AMADEUS_CONFIRM_RISKY` | `0` lets risky terminal commands run without approval (default on) |
 | `TOPIC_URL` | the ntfy topic URL for phone pushes |
 | `SEARXNG_URL` | the SearXNG instance web_search uses |
 | `GOG_BIN`, `GOG_ACCOUNT` | the gog CLI for the calendar |
@@ -309,8 +442,17 @@ How much it may do is set by `ACCESS_LEVEL` in
 | Level | What it allows |
 | --- | --- |
 | `RESTRICTED` | An allowlist of read-only commands, run without a shell, inside the workspace only. No pipes, redirection or chaining. |
-| `MEDIUM` (default) | A full shell anywhere on the filesystem, minus anything that administers the box: sudo, package installs, service/user/firewall/mount changes, containers, writes into system directories. |
-| `UNRESTRICTED` | Everything except a short list of irreversible commands — wiping `/`, formatting a disk, powering off — which are refused at every level. |
+| `MEDIUM` | A full shell anywhere on the filesystem, minus anything that administers the box: sudo, package installs, service/user/firewall/mount changes, containers, writes into system directories. |
+| `UNRESTRICTED` (the code's default) | Everything except a short list of irreversible commands — wiping `/`, formatting a disk, powering off — which are refused at every level. What `MEDIUM` refuses needs approval instead (below). |
+
+At `MEDIUM` and `UNRESTRICTED`, commands that are often right but costly when
+wrong need the user's approval first: recursive deletes, force-pushes,
+`git reset --hard` / `git clean`, force-deleting a branch, killing processes
+by name or with `-9`, `find -delete`, recursive `chmod`/`chown`, `dd`,
+`truncate`. In a chat the command is refused with an Approve / Deny card
+under the reply; approving allows that exact command once, for 15 minutes,
+and tells the agent to run it again. On a heartbeat nobody can approve, so
+it is simply refused. `AMADEUS_CONFIRM_RISKY=0` turns this off.
 
 The levels are pattern checks on a command line: a guard rail against a
 careless model, not a sandbox and not a security boundary. Anything determined
