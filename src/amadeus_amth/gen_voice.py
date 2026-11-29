@@ -7,6 +7,8 @@ import shutil
 from pathlib import Path
 import ollama
 
+from .speech import speakable
+
 
 load_dotenv()
 
@@ -68,7 +70,10 @@ def gen_voice(text):
     if not VOICE_ID:
         raise RuntimeError("VOICE_ID is not set in .env; no voice to speak in.")
     text_id = voice_id_for(text)
-    spoken = auto_tag(text)
+    # The clip is keyed by the reply as shown, but what is spoken is the
+    # voice-friendly version: no code, LaTeX or tables read out, and only the
+    # opening of a long reply (speech.py).
+    spoken = auto_tag(speakable(text))
     audio = elevenlabs.text_to_speech.convert(
         text=spoken,
         voice_id = VOICE_ID,

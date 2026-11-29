@@ -1,16 +1,29 @@
 """The heartbeat: what Amadeus does while nobody is talking to it.
 
-One loop in the background, three jobs:
+One loop in the background, four jobs:
 
-  * beats      every `interval` minutes the full agent gets the housekeeping
-               prompt plus a line of context (the time, how long the user
-               has been quiet) and decides for itself whether anything is worth
-               doing, or worth messaging the user about (outreach.py).
+  * beats      every `interval` minutes the agent may wake, look around and
+               decide whether anything is worth doing or messaging the user
+               about (outreach.py). Most beats have nothing to do, so a beat
+               first asks one cheap, tool-free question ("is there anything
+               here worth a full run?") and only then runs the full agent.
+               In quiet hours a beat is skipped unless the agent booked it.
+  * follow-ups check-ins the agent scheduled for itself (followups.py). The
+               loop wakes when one falls due and hands it to that beat, so
+               "how did the interview go?" arrives on time instead of on the
+               next hourly beat that happens to remember it.
   * routines   the morning brief and the Sunday weekly digest, at fixed
                times in the user's timezone. Each follows a playbook in
                workspace/skills, and its reply is sent to them as a message.
   * sleep-time memory consolidation (memory/sleep_time.py), on a beat once
-               the user has gone quiet and there is conversation it hasn't seen.
+               the user has gone quiet and there is conversation (or reply
+               feedback) it hasn't seen.
+
+Beats and routines run on a throwaway copy of the conversation
+(agent.chat(commit=False)): their prompts, tool calls and log lines used to be
+committed into the same short-term memory as the user's conversation, an
+hour's worth at a time, pushing the real conversation out. Only what they
+actually sent the user is kept (agent.remember_sent).
 
 The pace is adjustable: from the settings panel, and by the agent itself
 through set_heartbeat / wake_me_in (tools/heartbeat_tool.py). When the panel
@@ -26,20 +39,12 @@ import contextlib
 import json
 import os
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from datetime import datetime, timedelta
 
-from . import chat_log, outreach
-from .memory import sleep_time
+from . import chat_log, feedback, followups, outreach
+from .clock import TIMEZONE, ago, coerce, local_now, quiet_ends_at, quiet_label, quiet_now  # noqa: F401 (re-exported)
+from .memory import core_memory, sleep_time
 from .tools.workspace_tool import WORKSPACE_ROOT
-
-# The user's timezone, e.g. "Europe/London", for when the server's clock runs
-# on another one (UTC, typically). Unset means the server's local time.
-try:
-    TIMEZONE = ZoneInfo(os.environ["AMADEUS_TIMEZONE"]) if os.getenv("AMADEUS_TIMEZONE") else None
-except ZoneInfoNotFoundError:
-    print("[heartbeat] Unknown AMADEUS_TIMEZONE; using the server's local time.")
-    TIMEZONE = None
 
 STATE_PATH = WORKSPACE_ROOT / "state" / "heartbeat.json"
 
@@ -57,6 +62,14 @@ CONSOLIDATE_AFTER_IDLE = timedelta(minutes=int(os.getenv("CONSOLIDATE_AFTER_IDLE
 # within this window; later than that, a morning brief is no use.
 ROUTINE_GRACE = timedelta(hours=3)
 
+# The pre-check before a full beat. BEAT_TRIAGE=0 runs every beat in full.
+TRIAGE = (os.getenv("BEAT_TRIAGE") or "1").strip().lower() not in ("0", "false", "no", "off")
+# However quiet things look, a full beat runs at least this often, so
+# housekeeping still happens.
+TRIAGE_STALE = timedelta(hours=6)
+# How long to wait before retrying a due follow-up after the model was unreachable.
+FOLLOWUP_RETRY = timedelta(minutes=5)
+
 ROUTINE_PROMPT = (
     "Routine: {label}. This is not a message from the user. Read "
     "skills/{skill}/SKILL.md and follow it. Your final reply is sent to them "
@@ -64,20 +77,23 @@ ROUTINE_PROMPT = (
     "allows."
 )
 
+TRIAGE_PROMPT = (
+    "You decide whether this heartbeat needs a full run of the assistant (with "
+    "tools) or can be skipped. Full runs cost time and money, and most beats "
+    "should be skipped. Act only when something specific needs doing or "
+    "checking now: a deadline or event within about a day that the user may "
+    "need reminding of, something the assistant promised to do or check, a job "
+    "it left running, or news the user would clearly want now. Don't act just "
+    "to tidy up, say hello, or repeat something already sent. If the last full "
+    "run was more than {stale} hours ago, act anyway so housekeeping happens.\n"
+    'Return JSON: {{"act": true or false, "reason": "a few words"}}.'
+)
 
-def local_now() -> datetime:
-    """The user's wall-clock time (see TIMEZONE). Routines run on it."""
-    return datetime.now(TIMEZONE)
-
-
-def ago(moment: datetime | None) -> str:
-    """'25 min ago', '3 h 10 min ago', or 'not today' for None."""
-    if moment is None:
-        return "not today"
-    minutes = int((datetime.now() - moment).total_seconds() // 60)
-    if minutes < 60:
-        return f"{minutes} min ago"
-    return f"{minutes // 60} h {minutes % 60} min ago"
+TRIAGE_FORMAT = {
+    "type": "object",
+    "properties": {"act": {"type": "boolean"}, "reason": {"type": "string"}},
+    "required": ["act", "reason"],
+}
 
 
 @dataclass(frozen=True)
@@ -111,6 +127,17 @@ ROUTINES = (
 )
 
 
+def _iso(moment: datetime | None) -> str | None:
+    return moment.isoformat(timespec="minutes") if moment else None
+
+
+def _parse(text: str | None) -> datetime | None:
+    try:
+        return coerce(datetime.fromisoformat(text)) if text else None
+    except ValueError:
+        return None
+
+
 class Heartbeat:
     def __init__(self):
         state = self._load()
@@ -125,10 +152,15 @@ class Heartbeat:
         self.last_change = state.get("last_change")
         # How far through today's log consolidation has read, and what it did.
         self.consolidated = state.get("consolidated", {})
+        # How many feedback entries consolidation has already read.
+        self.feedback_seen = state.get("feedback_seen", 0)
+        # When a beat last ran the full agent (not skipped by triage).
+        self.last_full_beat = _parse(state.get("last_full_beat"))
 
         self.next_beat_at = local_now() + timedelta(minutes=self.interval)
         self.wake_reason = None   # set by wake_me_in, read out on that beat
-        self.last_beat = None     # {"at", "reply"}
+        self.last_beat = None     # {"at", "reply", "skipped"}
+        self._followup_retry_at = None
         self._loop = None
         self._changed = asyncio.Event()
 
@@ -150,6 +182,8 @@ class Heartbeat:
             "request": self.request,
             "last_change": self.last_change,
             "consolidated": self.consolidated,
+            "feedback_seen": self.feedback_seen,
+            "last_full_beat": _iso(self.last_full_beat),
         }
         STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
@@ -158,9 +192,14 @@ class Heartbeat:
         clients to refresh. Tools call in from worker threads, hence
         call_soon_threadsafe."""
         self._save()
+        self.poke()
+        outreach.broadcast({"type": "settings"})
+
+    def poke(self):
+        """Make the loop re-plan its sleep (a new follow-up, a changed pace).
+        Safe from any thread."""
         if self._loop is not None:
             self._loop.call_soon_threadsafe(self._changed.set)
-        outreach.broadcast({"type": "settings"})
 
     # ---- changing the pace ----
 
@@ -197,9 +236,10 @@ class Heartbeat:
             self._changed_now()
 
     def wake_in(self, minutes: float, reason: str = ""):
-        """One beat sooner than planned; the interval itself is unchanged."""
+        """One beat sooner than planned; the interval itself is unchanged.
+        A booked beat always runs in full, quiet hours included."""
         self.next_beat_at = min(self.next_beat_at, local_now() + timedelta(minutes=minutes))
-        self.wake_reason = reason or None
+        self.wake_reason = reason or "booked with wake_me_in"
         self._changed_now()
 
     # ---- the loop ----
@@ -208,25 +248,46 @@ class Heartbeat:
         now = local_now()
         return [(r, r.next_run(now, self.routine_runs.get(r.name))) for r in ROUTINES]
 
+    def _followup_wake(self) -> datetime | None:
+        """When the loop should wake for a follow-up: its due time, pushed past
+        quiet hours and past a retry back-off."""
+        due = followups.next_due()
+        if due is None:
+            return None
+        due = max(due, quiet_ends_at(max(due, local_now())))
+        if self._followup_retry_at:
+            due = max(due, self._followup_retry_at)
+        return due
+
+    def _followups_ready(self) -> bool:
+        now = local_now()
+        if quiet_now(now) or (self._followup_retry_at and now < self._followup_retry_at):
+            return False
+        return bool(followups.due_now(now))
+
     async def _sleep_until_due(self):
         # Cleared before planning, so a change that lands while we plan
         # still wakes the wait below instead of being lost.
         self._changed.clear()
-        wake_at = min([self.next_beat_at, *(slot for _, slot in self._routine_slots())])
-        seconds = (wake_at - local_now()).total_seconds()
+        candidates = [self.next_beat_at, *(slot for _, slot in self._routine_slots())]
+        followup = self._followup_wake()
+        if followup is not None:
+            candidates.append(followup)
+        seconds = (min(candidates) - local_now()).total_seconds()
         if seconds > 0:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._changed.wait(), seconds)
 
     async def run(self, agent):
         self._loop = asyncio.get_running_loop()
+        followups.on_change = self.poke
         while True:
             try:
                 await self._sleep_until_due()
                 for routine, slot in self._routine_slots():
                     if slot <= local_now():
                         await self.run_routine(agent, routine)
-                if local_now() >= self.next_beat_at:
+                if local_now() >= self.next_beat_at or self._followups_ready():
                     await self.beat(agent)
             except asyncio.CancelledError:
                 raise
@@ -235,7 +296,7 @@ class Heartbeat:
                 # A persistent fault retries once a minute, not in a tight loop.
                 await asyncio.sleep(60)
 
-    def _beat_prompt(self, agent) -> str:
+    def _context_lines(self) -> list[str]:
         now = local_now()
         lines = [
             f"[Heartbeat · {now:%a %d %b, %H:%M} · every {self.interval} min]",
@@ -243,9 +304,66 @@ class Heartbeat:
             f"You last reached out to them: {ago(outreach.last_posted_at)}.",
             f"Chat open on one of their devices right now: {'yes' if outreach.listening() else 'no'}.",
         ]
-        if self.wake_reason:
-            lines.append(f"You asked to be woken for this: {self.wake_reason}")
+        recent = chat_log.recent_proactive(5)
+        if recent:
+            lines.append("Your last messages to them (never repeat these):")
+            lines += [f"- [{t['day'][5:]} {t['time']}] {t['text'][:200]}" for t in recent]
+        return lines
+
+    def _beat_prompt(self, agent, reason: str | None, due: list[dict]) -> str:
+        lines = self._context_lines()
+        if due:
+            lines.append("Follow-ups due now:")
+            lines += [f"- {followups.describe(i)}" for i in due]
+            lines.append(
+                "Check in on these if they still make sense (one message can cover "
+                "several), then resolve_followup each one."
+            )
+        if reason:
+            lines.append(f"You asked to be woken for this: {reason}")
         return "\n".join(lines) + "\n\n" + agent.housekeeping_prompt
+
+    async def _triage(self, agent) -> tuple[bool, str]:
+        """The cheap pre-check: (act, reason). Fails open: if the model can't
+        answer, the beat runs."""
+        if self.last_full_beat is None or local_now() - self.last_full_beat > TRIAGE_STALE:
+            return True, "no full beat for a while"
+        recent = [
+            m for m in agent.str_mem.get_memory()[1:]
+            if m.get("role") in ("user", "assistant") and (m.get("content") or "").strip()
+        ][-12:]
+        conversation = "\n".join(f"{m['role']}: {m['content'][:300]}" for m in recent)
+        content = "\n".join([
+            *self._context_lines(),
+            f"Last full run: {ago(self.last_full_beat)}.",
+            "",
+            "Core memory:", core_memory.read() or "(empty)",
+            "",
+            followups.prompt_section() or "No open follow-ups.",
+            "",
+            "Recent conversation:", conversation or "(none)",
+        ])
+        message = await agent.call_model(
+            agent.model,
+            [
+                {"role": "system", "content": TRIAGE_PROMPT.format(stale=int(TRIAGE_STALE.total_seconds() // 3600))},
+                {"role": "user", "content": content},
+            ],
+            format=TRIAGE_FORMAT,
+        )
+        try:
+            verdict = json.loads(message.content)
+            return bool(verdict.get("act")), str(verdict.get("reason") or "").strip() or "no reason given"
+        except (AttributeError, TypeError, json.JSONDecodeError):
+            return True, "triage unavailable"
+
+    def _record_beat(self, text: str, skipped: bool, log: bool = True):
+        if log:
+            # Beats never pass through /chat, so they are logged here, marked so
+            # the chat UI never shows them as a reply.
+            chat_log.append_log("Amadeus", f"{chat_log.HOUSEKEEPING_MARK} {text}")
+        self.last_beat = {"at": local_now().isoformat(timespec="minutes"), "reply": text, "skipped": skipped}
+        outreach.broadcast({"type": "heartbeat"})
 
     async def beat(self, agent):
         # Rescheduled first, so a beat that fails can't fire again at once.
@@ -254,16 +372,47 @@ class Heartbeat:
         print("Heartbeat: beat")
         await self._maybe_consolidate(agent)
 
-        prompt = self._beat_prompt(agent)
-        self.wake_reason = None
-        # Always the full agent, whatever the panel's chat mode: a beat needs
-        # memory, messaging and its own pacing tools.
-        reply = await agent.chat(prompt, speak=False, mode="full")
-        # Beats never pass through /chat, so they are logged here, marked so
-        # the chat UI never shows them as a reply.
-        chat_log.append_log("Amadeus", f"{chat_log.HOUSEKEEPING_MARK} {reply}")
-        self.last_beat = {"at": local_now().isoformat(timespec="minutes"), "reply": reply}
-        outreach.broadcast({"type": "heartbeat"})
+        reason, self.wake_reason = self.wake_reason, None
+        if quiet_now() and not reason:
+            # Not logged: one line per beat all night says nothing.
+            return self._record_beat(f"skipped: quiet hours ({quiet_label()})", skipped=True, log=False)
+        due = followups.due_now() if not (self._followup_retry_at and local_now() < self._followup_retry_at) else []
+        if TRIAGE and not reason and not due:
+            act, why = await self._triage(agent)
+            if not act:
+                print(f"Heartbeat: skipped by triage ({why})")
+                return self._record_beat(f"skipped: {why}", skipped=True)
+
+        prompt = self._beat_prompt(agent, reason, due)
+        reply = await self._run_unprompted(agent, prompt)
+        if reply == agent.UNREACHABLE_REPLY:
+            # Leave the follow-ups due and come back in a few minutes.
+            self._followup_retry_at = local_now() + FOLLOWUP_RETRY
+        else:
+            self._followup_retry_at = None
+            followups.mark_surfaced([i["id"] for i in due])
+            self.last_full_beat = local_now()
+            self._save()
+        self._record_beat(reply, skipped=False)
+
+    async def _run_unprompted(self, agent, prompt: str, post_reply: bool = False) -> str:
+        """Run the full agent on `prompt` without touching the conversation,
+        then keep only what it sent the user. `post_reply` sends the reply
+        itself as a message (routines)."""
+        sent = []
+        token = outreach.collecting.set(sent)
+        try:
+            # Always the full agent, whatever the panel's chat mode: a beat
+            # needs memory, messaging and its own pacing tools. No memory
+            # lookup either: the prompt is the same every time, so it would
+            # recall the same things every time.
+            reply = await agent.chat(prompt, speak=False, mode="full", commit=False, recall=False)
+            if post_reply and reply != agent.UNREACHABLE_REPLY:
+                await asyncio.to_thread(outreach.post, reply, push=True)
+        finally:
+            outreach.collecting.reset(token)
+        await agent.remember_sent(sent)
+        return reply
 
     async def run_routine(self, agent, routine: Routine):
         # Marked before it runs: a routine that fails is reported, not retried
@@ -272,31 +421,34 @@ class Heartbeat:
         self._save()
         print(f"Heartbeat: {routine.label}")
         prompt = ROUTINE_PROMPT.format(label=routine.label, skill=routine.skill)
-        reply = await agent.chat(prompt, speak=False, mode="full")
-        await asyncio.to_thread(outreach.post, reply, push=True)
+        await self._run_unprompted(agent, prompt, post_reply=True)
 
     async def _maybe_consolidate(self, agent):
         last_user = chat_log.last_user_time()
-        if last_user and datetime.now() - last_user < CONSOLIDATE_AFTER_IDLE:
+        if last_user and local_now() - last_user < CONSOLIDATE_AFTER_IDLE:
             return  # mid-conversation
 
-        today = date.today().isoformat()
+        today = local_now().date().isoformat()
         turns = chat_log.read_log()
         seen = self.consolidated.get("turns", 0) if self.consolidated.get("date") == today else 0
         unseen = turns[seen:]
-        if not any(t["role"] == "user" for t in unseen):
+        ratings, total_ratings = feedback.since(self.feedback_seen)
+        if not any(t["role"] == "user" for t in unseen) and not ratings:
             return
 
-        summary = await sleep_time.consolidate(agent, unseen)
+        summary = await sleep_time.consolidate(agent, unseen, ratings)
         self.consolidated = {
             "date": today, "turns": len(turns), "summary": summary,
             "at": local_now().isoformat(timespec="minutes"),
         }
+        if not summary.startswith("skipped"):
+            self.feedback_seen = total_ratings
         self._save()
 
     # ---- for the settings panel and dashboard ----
 
     def snapshot(self) -> dict:
+        upcoming = followups.next_due()
         return {
             "interval_minutes": self.interval,
             "min_interval": MIN_INTERVAL,
@@ -308,6 +460,10 @@ class Heartbeat:
             "request": self.request,
             "last_change": self.last_change,
             "last_beat": self.last_beat,
+            "last_full_beat": _iso(self.last_full_beat),
+            "triage": TRIAGE,
+            "quiet_hours": quiet_label(),
+            "next_followup": _iso(upcoming),
             "consolidated": self.consolidated,
             "routines": [
                 {

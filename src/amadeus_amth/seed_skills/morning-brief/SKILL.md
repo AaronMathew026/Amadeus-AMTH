@@ -38,6 +38,8 @@ Under about 10 lines, in your own voice:
 - a greeting and the single most important thing today,
 - today's schedule (times and titles only),
 - deadlines and commitments coming up, with dates,
+- anything from your open follow-ups that falls today (just mention it;
+  the check-in itself comes on its own beat),
 - tasks / inbox verdict if gathered,
 - one suggestion for how to use the free time, if there is any.
 

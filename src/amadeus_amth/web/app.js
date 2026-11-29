@@ -5,9 +5,23 @@ const send = document.getElementById("send");
 const statusEl = document.getElementById("status");
 const statusText = document.getElementById("status-text");
 
+const stopBtn = document.getElementById("stop");
+
 // On touch keyboards Enter inserts a newline and the send button submits.
 const touch = matchMedia("(hover: none)").matches;
 let busy = false;
+// The /chat/stream exchange in flight, for the stop button.
+let currentExchange = null;
+// The persona's name, from IDENTITY.md via /settings: the turn labels, the
+// title and the placeholder all follow it.
+let botName = "AMADEUS";
+const displayName = () => settings?.persona?.name || "Amadeus";
+// The day shown while browsing history (null = today). Today's turns wait in
+// todayStash meanwhile, so a reply or a proactive message landing while you
+// read an old day goes where it belongs.
+let viewingDay = null;
+const todayStash = document.createDocumentFragment();
+const logTarget = () => (viewingDay ? todayStash : log);
 
 const scrollDown = () => log.scrollTo({ top: log.scrollHeight });
 // False once the reader has scrolled up to read; a growing reply then stops
@@ -297,7 +311,36 @@ log.addEventListener("error", (e) => {
 
 function syncSend() {
   send.disabled = busy || !(msg.value.trim() || attached.length);
+  // While a reply is being written the send button becomes stop.
+  send.hidden = busy;
+  stopBtn.hidden = !busy;
 }
+
+// What went wrong, in words a person can act on.
+function friendlyError(err) {
+  const text = String(err?.message || err);
+  if (/Failed to fetch|NetworkError|Load failed/i.test(text)) return "Couldn't reach the server. Check the connection and try again.";
+  if (/\b401\b/.test(text)) return "Your session has expired. Reload the page to sign in again.";
+  if (/\b5\d\d\b/.test(text)) return "The server hit an error. Try again in a moment.";
+  if (/connection closed/i.test(text)) return "The connection dropped before the reply finished. It may still appear after a reload.";
+  return text.replace(/^Error:\s*/, "");
+}
+
+// A fetch that sends you to sign in when the session has gone.
+async function api(path, options = {}) {
+  const r = await fetch(path, { cache: "no-store", ...options });
+  if (r.status === 401) {
+    location.href = "/login";
+    throw new Error("server returned 401");
+  }
+  return r;
+}
+
+const postJson = (path, body) => api(path, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
 
 /* ---------------- file attachments ---------------- */
 const attached = []; // File objects waiting to be sent with the next message
@@ -351,7 +394,7 @@ addEventListener("drop", (e) => {
 async function uploadAll(files) {
   const names = [];
   for (const f of files) {
-    const r = await fetch(`/upload?filename=${encodeURIComponent(f.name)}`, { method: "POST", body: f });
+    const r = await api(`/upload?filename=${encodeURIComponent(f.name)}`, { method: "POST", body: f });
     if (!r.ok) throw new Error(`${f.name}: ${(await r.json().catch(() => ({}))).detail || r.status}`);
     names.push((await r.json()).name);
   }
@@ -382,14 +425,13 @@ function showPending(bubble, activity = "") {
   }
 }
 
-// Returns the bubble so a pending turn can be filled in once the reply lands.
-// `proactive` marks a message Amadeus sent without being asked.
-function addTurn(role, text, time = clock(), proactive = false) {
-  document.body.classList.add("started");
+// One message as an element. `proactive` marks a message Amadeus sent
+// without being asked.
+function buildTurn(role, text, time = clock(), proactive = false) {
   const turn = document.createElement("div");
   turn.className = `turn ${role}${proactive ? " proactive" : ""}`;
   turn.innerHTML = '<div class="tag"><b></b><time></time></div><div class="bubble"></div>';
-  turn.querySelector("b").textContent = role === "bot" ? "AMADEUS" : "YOU";
+  turn.querySelector("b").textContent = role === "bot" ? botName : "YOU";
   turn.querySelector("time").textContent = time;
   if (proactive) {
     const mark = document.createElement("span");
@@ -404,11 +446,27 @@ function addTurn(role, text, time = clock(), proactive = false) {
     setBody(bubble, text, role === "bot");
     turn.dataset.text = text;
   }
-  log.append(turn);
-  syncReplay();
+  return turn;
+}
+
+// Returns the bubble so a pending turn can be filled in once the reply lands.
+function addTurn(role, text, time = clock(), proactive = false) {
+  document.body.classList.add("started");
+  const turn = buildTurn(role, text, time, proactive);
+  logTarget().append(turn);
+  syncActions();
   tMsgs.textContent = ++turnCount;
-  scrollDown();
-  return bubble;
+  if (!viewingDay) scrollDown();
+  return turn.querySelector(".bubble");
+}
+
+function buildInterim(text, time = clock()) {
+  const turn = document.createElement("div");
+  turn.className = "turn interim";
+  turn.title = `${time} · interim, not kept in memory`;
+  turn.innerHTML = '<div class="bubble"></div>';
+  setBody(turn.querySelector(".bubble"), text, true);
+  return turn;
 }
 
 // What Amadeus wrote mid-reply before going back to its tools ("let me
@@ -417,33 +475,172 @@ function addTurn(role, text, time = clock(), proactive = false) {
 // order. It isn't counted as a message and can't be replayed.
 function addInterim(text, time = clock(), before = null) {
   document.body.classList.add("started");
-  const turn = document.createElement("div");
-  turn.className = "turn interim";
-  turn.title = `${time} · interim, not kept in memory`;
-  turn.innerHTML = '<div class="bubble"></div>';
-  setBody(turn.querySelector(".bubble"), text, true);
+  const turn = buildInterim(text, time);
   if (before) before.before(turn);
-  else log.append(turn);
+  else logTarget().append(turn);
+}
+
+/* ---- tool cards: what the agent ran, and what came back ---- */
+// One card per round of tool calls, above the reply, collapsed by default.
+// Live only: the chat log keeps the conversation, not the tool traffic.
+function addToolRun(calls, beforeTurn, cards) {
+  const run = document.createElement("div");
+  run.className = "turn toolrun";
+  for (const call of calls) {
+    const card = document.createElement("details");
+    card.className = "tool-card running";
+    card.innerHTML = '<summary><span class="tool-name"></span><span class="tool-state">running…</span></summary>' +
+      '<div class="tool-io"><small>ARGUMENTS</small><pre class="tool-args"></pre><small>RESULT</small><pre class="tool-result">…</pre></div>';
+    card.querySelector(".tool-name").textContent = call.name;
+    card.querySelector(".tool-args").textContent = call.args;
+    run.append(card);
+    cards.set(call.id, card);
+  }
+  beforeTurn.before(run);
+}
+
+function fillToolResult(event, cards) {
+  const card = cards.get(event.id);
+  if (!card) return;
+  card.classList.remove("running");
+  card.classList.toggle("failed", !event.ok);
+  card.querySelector(".tool-state").textContent = event.ok ? "done" : "failed";
+  card.querySelector(".tool-result").textContent = event.result;
+}
+
+/* ---- answers the agent asked for: options and approvals ---- */
+// Buttons under a reply that asked the user to pick (ask_user). A tap sends
+// the pick as the next message.
+function showOptions(turn, options) {
+  turn.querySelector(".options")?.remove();
+  if (!options?.length) return;
+  const row = document.createElement("div");
+  row.className = "options";
+  for (const option of options) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "chip";
+    b.textContent = option;
+    b.onclick = () => sendText(option);
+    row.append(b);
+  }
+  turn.append(row);
+}
+
+// A risky command waiting for the user's OK (approvals.py): Approve / Deny,
+// then tell the agent which, as a message.
+function showApproval(turn, event) {
+  const card = document.createElement("div");
+  card.className = "approval";
+  card.innerHTML = '<p><b>Needs your OK:</b> <span class="why"></span></p><pre></pre>' +
+    '<div class="row"><button type="button" class="btn primary">Approve</button>' +
+    '<button type="button" class="btn ghost">Deny</button><span class="note show"></span></div>';
+  card.querySelector(".why").textContent = `this command ${event.reason}.`;
+  card.querySelector("pre").textContent = event.command;
+  const [approve, deny] = card.querySelectorAll("button");
+  const status = card.querySelector(".note");
+  const decide = async (ok) => {
+    approve.disabled = deny.disabled = true;
+    try {
+      const r = await postJson(`/approvals/${event.id}`, { approve: ok });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `server returned ${r.status}`);
+      status.textContent = ok ? "Approved." : "Denied.";
+      card.classList.add(ok ? "approved" : "denied");
+      sendText(ok ? `Approved, go ahead and run it: ${event.command}` : `Denied, don't run that: ${event.command}`);
+    } catch (err) {
+      status.textContent = friendlyError(err);
+      approve.disabled = deny.disabled = false;
+    }
+  };
+  approve.onclick = () => decide(true);
+  deny.onclick = () => decide(false);
+  turn.append(card);
 }
 
 // Only the newest few replies can be replayed; the server keeps just that many clips.
 const REPLAY_LIMIT = 5;
 
-function syncReplay() {
-  const replies = [...log.querySelectorAll(".turn.bot[data-text]:not(.error)")].slice(-REPLAY_LIMIT);
+function tagButton(turn, cls, label, title) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = `act ${cls}`;
+  b.title = title;
+  b.setAttribute("aria-label", title);
+  b.textContent = label;
+  turn.querySelector(".tag").append(b);
+  return b;
+}
+
+// The buttons on replies: replay voice on the newest few, 👍 / 👎 on every
+// reply, and regenerate on the last one if it answers a message of yours.
+function syncActions() {
+  if (viewingDay) return;
+  const replies = [...log.querySelectorAll(".turn.bot[data-text]:not(.error)")];
+  const replayable = replies.slice(-REPLAY_LIMIT);
+  const turns = [...log.querySelectorAll(".turn.bot, .turn.user")];
+  const last = turns[turns.length - 1];
   for (const turn of log.querySelectorAll(".turn.bot")) {
     const btn = turn.querySelector(".replay");
-    if (replies.includes(turn)) {
-      if (btn) continue;
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "replay";
-      b.title = "Replay voice";
-      b.setAttribute("aria-label", "Replay voice");
-      b.textContent = "▶ REPLAY";
-      turn.querySelector(".tag").append(b);
-    } else btn?.remove();
+    if (replayable.includes(turn)) btn || tagButton(turn, "replay", "▶ REPLAY", "Replay voice");
+    else btn?.remove();
+
+    const ratable = turn.dataset.text && !turn.classList.contains("error") && !turn.classList.contains("proactive");
+    if (ratable && !turn.querySelector(".rate")) {
+      tagButton(turn, "rate up", "▲", "Good reply");
+      tagButton(turn, "rate down", "▼", "Bad reply");
+    }
+    const regen = turn.querySelector(".regen");
+    const canRegen = turn === last && ratable && previousUserTurn(turn);
+    if (canRegen && !regen) tagButton(turn, "regen", "↻", "Answer again");
+    else if (!canRegen) regen?.remove();
   }
+}
+
+function previousUserTurn(turn) {
+  for (let el = turn.previousElementSibling; el; el = el.previousElementSibling) {
+    if (el.classList.contains("user")) return el;
+    if (el.classList.contains("bot")) return null;
+  }
+  return null;
+}
+
+// The message a user turn sent, without the attachment lines.
+const sentText = (turn) => (turn.dataset.text || "").split("\n📎 ")[0];
+
+log.addEventListener("click", async (e) => {
+  const rate = e.target.closest(".rate");
+  if (rate) return rateReply(rate);
+  const regen = e.target.closest(".regen");
+  if (regen && !busy) return regenerate(regen.closest(".turn"));
+});
+
+async function rateReply(btn) {
+  const turn = btn.closest(".turn");
+  const rating = btn.classList.contains("up") ? "up" : "down";
+  turn.querySelectorAll(".rate").forEach((b) => b.classList.toggle("on", b === btn));
+  const user = previousUserTurn(turn);
+  const base = { rating, text: turn.dataset.text, prompt: user ? sentText(user) : "" };
+  const send = (note = "") => postJson("/feedback", { ...base, note }).catch(() => {});
+  if (rating === "up") return send();
+  // A thumbs down asks, once, what was off. Enter sends it; leaving it sends the rating alone.
+  if (turn.querySelector(".rate-note")) return;
+  const input = document.createElement("input");
+  input.className = "rate-note";
+  input.placeholder = "What was off? (optional · Enter to send)";
+  let sent = false;
+  const finish = (note) => {
+    if (sent) return;
+    sent = true;
+    send(note);
+    input.replaceWith(Object.assign(document.createElement("span"), { className: "rate-thanks", textContent: "Thanks, noted." }));
+  };
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") finish(input.value.trim());
+    if (ev.key === "Escape") finish("");
+  });
+  input.addEventListener("blur", () => finish(input.value.trim()));
+  turn.append(input);
+  input.focus();
 }
 
 log.addEventListener("click", async (e) => {
@@ -453,11 +650,7 @@ log.addEventListener("click", async (e) => {
   btn.disabled = true;
   btn.textContent = "… LOADING";
   try {
-    const r = await fetch("/voice/replay", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: btn.closest(".turn").dataset.text }),
-    });
+    const r = await postJson("/voice/replay", { text: btn.closest(".turn").dataset.text });
     const { audio } = await r.json();
     if (!audio) throw new Error("no audio");
     voicePlayer.src = `${audio}?t=${Date.now()}`;
@@ -479,7 +672,7 @@ function fill(bubble, text, isError) {
     turn.classList.add("error");
     turn.querySelector("b").textContent = "ERROR";
   }
-  syncReplay();
+  syncActions();
   turn.querySelector("time").textContent = clock();
 }
 
@@ -518,6 +711,8 @@ async function* sseEvents(response) {
 // since every paint re-renders its markdown from the top.
 async function streamReply(response, bubble) {
   let draft = "", activity = "", frame = 0;
+  const turn = bubble.closest(".turn");
+  const cards = new Map();
   const paint = () => {
     frame = 0;
     const following = atBottom();
@@ -528,13 +723,15 @@ async function streamReply(response, bubble) {
   try {
     for await (const event of sseEvents(response)) {
       if (event.type === "done") return event;
+      if (event.type === "stopped") return { stopped: true, response: draft };
       if (event.type === "error") throw new Error(event.message);
-      if (event.type === "delta") draft += event.text;
+      if (event.type === "start") currentExchange = event.id;
+      else if (event.type === "delta") draft += event.text;
       else if (event.type === "replace") draft = event.text;
       else if (event.type === "status") activity = event.text;
       else if (event.type === "note") {
         const following = atBottom();
-        addInterim(event.text, clock(), bubble.closest(".turn"));
+        addInterim(event.text, clock(), turn);
         draft = "";
         if (following) scrollDown();
       }
@@ -542,7 +739,10 @@ async function streamReply(response, bubble) {
         // That turn's text was not the reply; the model is working instead.
         draft = "";
         activity = `running ${[...new Set(event.names)].join(", ")}`;
+        if (event.calls) addToolRun(event.calls, turn, cards);
       }
+      else if (event.type === "tool_result") fillToolResult(event, cards);
+      else if (event.type === "approval") showApproval(turn, event);
       if (draft) activity = "";
       frame ||= requestAnimationFrame(paint);
     }
@@ -568,12 +768,17 @@ async function ping() {
 // Replays today's conversation from the server's daily chat log.
 async function loadHistory() {
   try {
-    const r = await fetch("/history", { cache: "no-store" });
+    const r = await api("/history");
     if (!r.ok) return;
-    for (const t of (await r.json()).turns) {
+    const turns = (await r.json()).turns;
+    for (const t of turns) {
       if (t.interim) addInterim(t.text, t.time);
       else addTurn(t.role, t.text, t.time, t.proactive);
     }
+    // A question still waiting for its answer gets its buttons back.
+    const last = turns[turns.length - 1];
+    const lastBot = [...log.querySelectorAll(".turn.bot")].pop();
+    if (last?.options?.length && lastBot) showOptions(lastBot, last.options);
   } catch {
     // Offline: start with an empty log; ping() shows the status.
   }
@@ -583,11 +788,8 @@ async function loadHistory() {
 // Skipped when the face is switched off, so no beam call is spent on it.
 function react(text) {
   if (document.body.classList.contains("no-lights")) return;
-  fetch("/emotion", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
-  }).then((e) => e.json()).then((d) => window.Lights?.set(d.emotion)).catch(() => {});
+  postJson("/emotion", { text })
+    .then((e) => e.json()).then((d) => window.Lights?.set(d.emotion)).catch(() => {});
 }
 
 /* ---------------- messages Amadeus starts ----------------
@@ -620,9 +822,10 @@ function closeEvents() {
 
 async function catchUp() {
   try {
-    const r = await fetch("/history", { cache: "no-store" });
+    const r = await api("/history");
     if (!r.ok) return;
-    const shown = new Set([...log.querySelectorAll(".turn.proactive")].map((t) => t.dataset.text));
+    const shown = new Set([...log.querySelectorAll(".turn.proactive"), ...todayStash.querySelectorAll(".turn.proactive")]
+      .map((t) => t.dataset.text));
     for (const t of (await r.json()).turns) {
       if (t.proactive && !shown.has(t.text)) showProactive(t.text, t.time);
     }
@@ -631,49 +834,97 @@ async function catchUp() {
   }
 }
 
+// One exchange with the server, streamed into a new reply bubble. With
+// `regenerate` the user's message is already on screen (and in the log), and
+// the old reply has just been taken away.
+async function exchange(text, toUpload = [], { regenerate = false } = {}) {
+  if (viewingDay) showToday();
+  document.querySelectorAll(".options").forEach((el) => el.remove());
+  busy = true;
+  const t0 = performance.now();
+  syncSend();
+  document.body.classList.add("thinking");
+  if (!regenerate) addTurn("user", text + toUpload.map((f) => `\n📎 ${f.name}`).join(""));
+  const pending = addTurn("bot", null);
+  const turn = pending.closest(".turn");
+
+  try {
+    const files = await uploadAll(toUpload);
+    const r = await api("/chat/stream", {
+      method: "POST",
+      // Without this the server answers in the NDJSON an older app.js expects.
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({ message: text, files, speak: voiceEnabled.checked, regenerate }),
+    });
+    if (!r.ok) throw new Error(`server returned ${r.status}`);
+    const result = await streamReply(r, pending);
+    const following = atBottom();
+    if (result.stopped) {
+      fill(pending, result.response ? `${result.response}\n\n*(stopped)*` : "*(stopped)*");
+      turn.classList.add("stopped");
+    } else {
+      fill(pending, result.response);
+      showOptions(turn, result.options);
+      playVoice(result.audio);
+      react(result.response);
+    }
+    if (following) scrollDown();
+    tLast.textContent = Math.round(performance.now() - t0) + " ms";
+    setStatus(true);
+  } catch (err) {
+    fill(pending, friendlyError(err), true);
+    scrollDown();
+    ping();
+  } finally {
+    busy = false;
+    currentExchange = null;
+    syncSend();
+    syncActions();
+    document.body.classList.remove("thinking");
+    if (!touch && !document.body.matches(".settings-open, .history-open")) msg.focus();
+  }
+}
+
+// Send `text` as if typed: option buttons, approvals, starter chips.
+function sendText(text) {
+  if (busy) return;
+  exchange(text);
+}
+
+// Answer the last message again: the old reply (and the tool cards and
+// interim notes in front of it) goes, and a fresh one is written.
+function regenerate(botTurn) {
+  const user = previousUserTurn(botTurn);
+  if (!user) return;
+  for (let el = user.nextElementSibling; el; ) {
+    const next = el.nextElementSibling;
+    el.remove();
+    el = next;
+  }
+  exchange(sentText(user), [], { regenerate: true });
+}
+
 form.onsubmit = async (e) => {
   e.preventDefault();
   const typed = msg.value.trim();
   if ((!typed && !attached.length) || busy) return;
   const text = typed || "(see attached files)";
   const toUpload = attached.splice(0);
-
   msg.value = "";
   autoGrow();
   renderFiles();
-  busy = true;
-  const t0 = performance.now();
-  syncSend();
-  document.body.classList.add("thinking");
-  addTurn("user", text + toUpload.map((f) => `\n📎 ${f.name}`).join(""));
-  const pending = addTurn("bot", null);
+  exchange(text, toUpload);
+};
 
+stopBtn.onclick = async () => {
+  if (!currentExchange) return;
+  stopBtn.disabled = true;
   try {
-    const files = await uploadAll(toUpload);
-    const r = await fetch("/chat/stream", {
-      method: "POST",
-      // Without this the server answers in the NDJSON an older app.js expects.
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      body: JSON.stringify({ message: text, files, speak: voiceEnabled.checked }),
-    });
-    if (!r.ok) throw new Error(`server returned ${r.status}`);
-    const result = await streamReply(r, pending);
-    const following = atBottom();
-    fill(pending, result.response);
-    if (following) scrollDown();
-    tLast.textContent = Math.round(performance.now() - t0) + " ms";
-    playVoice(result.audio);
-    react(result.response);
-    setStatus(true);
-  } catch (err) {
-    fill(pending, String(err), true);
-    scrollDown();
-    ping();
+    await api(`/chat/${currentExchange}/cancel`, { method: "POST" });
+  } catch {
+    // The stream ends on its own; nothing to undo.
   } finally {
-    busy = false;
-    syncSend();
-    document.body.classList.remove("thinking");
-    if (!touch && !document.body.classList.contains("settings-open")) msg.focus();
+    stopBtn.disabled = false;
   }
 };
 
@@ -685,13 +936,109 @@ msg.addEventListener("keydown", (e) => {
   }
 });
 
-document.querySelectorAll(".chip").forEach((chip) => {
-  chip.onclick = () => {
-    msg.value = chip.textContent;
-    syncSend();
-    form.requestSubmit();
-  };
+document.querySelectorAll(".empty .chip").forEach((chip) => {
+  chip.onclick = () => sendText(chip.textContent);
 });
+
+/* ---------------- history drawer ----------------
+   Every day the chat log has, and a search across all of them. Opening a day
+   shows it read-only in place of today; "Back to today" (or sending a
+   message) brings today back exactly as it was. */
+const historyPanel = document.getElementById("history-panel");
+const historyBtn = document.getElementById("history-btn");
+const historyQ = document.getElementById("history-q");
+const historyResults = document.getElementById("history-results");
+const historyDays = document.getElementById("history-days");
+const dayLabel = (day) => new Date(`${day}T12:00:00`)
+  .toLocaleDateString([], { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+const mutedItem = (text) => Object.assign(document.createElement("li"), { className: "muted", textContent: text });
+
+function historyItem(head, body, onclick) {
+  const li = document.createElement("li");
+  const b = document.createElement("button");
+  b.type = "button";
+  b.innerHTML = "<b></b><span></span>";
+  b.querySelector("b").textContent = head;
+  b.querySelector("span").textContent = body;
+  b.onclick = onclick;
+  li.append(b);
+  return li;
+}
+
+async function loadDays() {
+  try {
+    const { days } = await (await api("/history/days")).json();
+    historyDays.replaceChildren(...(days.length
+      ? days.map((d) => historyItem(dayLabel(d), d, () => viewDay(d)))
+      : [mutedItem("No conversations yet.")]));
+  } catch (err) {
+    historyDays.replaceChildren(mutedItem(friendlyError(err)));
+  }
+}
+
+let searchTimer = 0;
+historyQ.addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(async () => {
+    const q = historyQ.value.trim();
+    historyResults.hidden = q.length < 2;
+    if (q.length < 2) return;
+    try {
+      const { results } = await (await api(`/history/search?q=${encodeURIComponent(q)}`)).json();
+      historyResults.replaceChildren(...(results.length
+        ? results.map((h) => historyItem(
+            `${dayLabel(h.day)} · ${h.time} · ${h.role === "user" ? "you" : botName.toLowerCase()}`,
+            h.snippet, () => viewDay(h.day, q)))
+        : [mutedItem("Nothing found.")]));
+    } catch (err) {
+      historyResults.replaceChildren(mutedItem(friendlyError(err)));
+    }
+  }, 250);
+});
+
+// Today as the server's log names it (the browser's date; close enough for
+// "is this the day already on screen").
+const isToday = (day) => day === new Date().toLocaleDateString("en-CA");
+
+async function viewDay(day, highlight = "") {
+  closeDrawer(historyPanel);
+  if (isToday(day)) return showToday();
+  let turns;
+  try {
+    const r = await api(`/history?day=${day}`);
+    if (!r.ok) throw new Error(`server returned ${r.status}`);
+    turns = (await r.json()).turns;
+  } catch (err) {
+    return alert(friendlyError(err));
+  }
+  if (!viewingDay) todayStash.append(...log.childNodes);
+  viewingDay = day;
+  document.body.classList.add("viewing-past");
+  const banner = document.createElement("div");
+  banner.className = "past-banner";
+  banner.innerHTML = '<span></span><button type="button" class="btn ghost">Back to today</button>';
+  banner.querySelector("span").textContent = `${dayLabel(day)} · read-only`;
+  banner.querySelector("button").onclick = showToday;
+  const nodes = turns.map((t) => (t.interim ? buildInterim(t.text, t.time) : buildTurn(t.role, t.text, t.time, t.proactive)));
+  log.replaceChildren(banner, ...nodes);
+  log.scrollTo({ top: 0 });
+  if (highlight) {
+    const hit = nodes.find((n) => (n.dataset.text || "").toLowerCase().includes(highlight.toLowerCase()));
+    if (hit) {
+      hit.classList.add("flash");
+      hit.scrollIntoView({ block: "center" });
+    }
+  }
+}
+
+function showToday() {
+  if (!viewingDay) return;
+  viewingDay = null;
+  document.body.classList.remove("viewing-past");
+  log.replaceChildren(...todayStash.childNodes);
+  syncActions();
+  scrollDown();
+}
 
 /* ---------------- settings drawer ---------------- */
 const panel = document.getElementById("panel");
@@ -710,6 +1057,7 @@ const voiceEnabled = document.getElementById("voice-enabled");
 const voicePlayer = document.getElementById("voice-player");
 const VOICE_ENABLED_KEY = "amadeus:voice-enabled";
 const modeInputs = [...document.querySelectorAll('input[name="chat-mode"]')];
+const modePill = document.getElementById("mode-pill");
 const modeNote = document.getElementById("mode-note");
 const tMode = document.getElementById("t-mode");
 const hbNum = document.getElementById("hb-num");
@@ -757,6 +1105,17 @@ function syncPanel() {
   resetHk.disabled = !settings || settings.housekeeping_prompt_is_default;
 }
 
+// The persona's name everywhere the page shows one.
+function applyName(name) {
+  if (!name) return;
+  botName = name.toUpperCase();
+  document.title = name;
+  document.getElementById("brand-name").textContent = botName;
+  document.getElementById("empty-title").textContent = `${name} online`;
+  msg.placeholder = `Message ${name}…`;
+  for (const b of document.querySelectorAll(".turn.bot:not(.error) .tag b")) b.textContent = botName;
+}
+
 // Fields the user is midway through editing keep their text; everything else
 // takes the server's value.
 function applySettings(data) {
@@ -764,6 +1123,7 @@ function applySettings(data) {
   const hkDirty = settings && hkPrompt.value.trim() !== settings.housekeeping_prompt;
   const hbDirty = settings && hbValue() !== settings.heartbeat.interval_minutes;
   settings = data;
+  applyName(data.persona?.name);
 
   iterNum.min = iterRange.min = data.min_iterations;
   iterNum.max = iterRange.max = data.max_iterations_limit;
@@ -786,11 +1146,11 @@ function syncHeartbeat() {
   tBeat.textContent = hhmm(hb.next_beat_at);
   const c = hb.last_change;
   hbChange.textContent = c
-    ? `Set to ${c.minutes} min by ${c.by === "Amadeus" ? "Amadeus" : "you"} at ${hhmm(c.at)}${c.reason ? ` — “${c.reason}”` : ""}.`
+    ? `Set to ${c.minutes} min by ${c.by === "Amadeus" ? displayName() : "you"} at ${hhmm(c.at)}${c.reason ? ` — “${c.reason}”` : ""}.`
     : "";
   hbRequest.hidden = !hb.request;
   if (hb.request) {
-    hbRequestText.textContent = `Amadeus asks to beat every ${hb.request.minutes} min: “${hb.request.reason}”`;
+    hbRequestText.textContent = `${displayName()} asks to beat every ${hb.request.minutes} min: “${hb.request.reason}”`;
   }
 }
 
@@ -799,6 +1159,8 @@ function syncHeartbeat() {
 function syncMode() {
   if (!settings) return;
   for (const input of modeInputs) input.checked = input.value === settings.chat_mode;
+  modePill.value = settings.chat_mode;
+  modePill.title = `${settings.chat_modes[settings.chat_mode]?.label} · ${settings.chat_modes[settings.chat_mode]?.model}`;
   for (const el of panel.querySelectorAll("[data-model]")) {
     el.textContent = settings.chat_modes[el.dataset.model]?.model ?? "?";
   }
@@ -806,9 +1168,8 @@ function syncMode() {
 }
 
 async function settingsRequest(path, body) {
-  const r = await fetch(path, {
+  const r = await api(path, {
     method: body === undefined ? "GET" : "POST",
-    cache: "no-store",
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -816,35 +1177,56 @@ async function settingsRequest(path, body) {
   applySettings(await r.json());
 }
 
-function openSettings() {
-  panel.hidden = scrim.hidden = false;
-  settingsBtn.setAttribute("aria-expanded", "true");
+// The two drawers (settings, history) share the scrim and the slide-in.
+const DRAWERS = new Map([
+  [panel, { cls: "settings-open", btn: settingsBtn, close: panelClose,
+    onOpen() {
+      sdGifMount();
+      settingsRequest("/settings").catch((err) => note(iterNote, friendlyError(err), "bad"));
+    },
+    onClosed() { sdDisarm(); sdGifUnmount(); } }],
+  [historyPanel, { cls: "history-open", btn: historyBtn, close: document.getElementById("history-close"),
+    onOpen() { loadDays(); historyQ.focus(); },
+    onClosed() {} }],
+]);
+
+function openDrawer(el) {
+  const d = DRAWERS.get(el);
+  for (const other of DRAWERS.keys()) if (other !== el && !other.hidden) closeDrawer(other);
+  el.hidden = scrim.hidden = false;
+  d.btn.setAttribute("aria-expanded", "true");
   // Next frame, so the browser paints the off-screen position first and the
   // drawer actually slides in rather than appearing.
-  requestAnimationFrame(() => document.body.classList.add("settings-open"));
-  sdGifMount();
-  settingsRequest("/settings").catch((err) => note(iterNote, String(err), "bad"));
-  panelClose.focus();
+  requestAnimationFrame(() => document.body.classList.add(d.cls));
+  d.close.focus();
+  d.onOpen();
 }
 
-function closeSettings() {
-  sdDisarm();
-  document.body.classList.remove("settings-open");
-  settingsBtn.setAttribute("aria-expanded", "false");
+function closeDrawer(el) {
+  const d = DRAWERS.get(el);
+  if (el.hidden) return;
+  document.body.classList.remove(d.cls);
+  d.btn.setAttribute("aria-expanded", "false");
+  if (el === panel) sdDisarm();
   // Hide only once it has slid back out, so it isn't yanked off screen.
   setTimeout(() => {
-    if (document.body.classList.contains("settings-open")) return;
-    panel.hidden = scrim.hidden = true;
-    sdGifUnmount();
+    if (document.body.classList.contains(d.cls)) return;
+    el.hidden = true;
+    if ([...DRAWERS.keys()].every((x) => x.hidden)) scrim.hidden = true;
+    d.onClosed();
   }, 350);
-  settingsBtn.focus();
+  d.btn.focus();
 }
 
+const openSettings = () => openDrawer(panel);
+const closeSettings = () => closeDrawer(panel);
 settingsBtn.onclick = openSettings;
 panelClose.onclick = closeSettings;
-scrim.onclick = closeSettings;
+historyBtn.onclick = () => openDrawer(historyPanel);
+document.getElementById("history-close").onclick = () => closeDrawer(historyPanel);
+scrim.onclick = () => DRAWERS.forEach((_, el) => closeDrawer(el));
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && document.body.classList.contains("settings-open")) closeSettings();
+  if (e.key === "Escape") DRAWERS.forEach((_, el) => closeDrawer(el));
 });
 
 iterRange.addEventListener("input", () => { iterNum.value = iterRange.value; syncPanel(); });
@@ -901,8 +1283,8 @@ hbAgent.addEventListener("change", () => {
   const allowed = hbAgent.checked;
   settingsRequest("/settings/heartbeat", { agent_can_adjust: allowed })
     .then(() => note(hbNote, allowed
-      ? "Amadeus can now pace its own heartbeat."
-      : "Amadeus will ask you before changing its heartbeat.", "ok"))
+      ? `${displayName()} can now pace its own heartbeat.`
+      : `${displayName()} will ask you before changing its heartbeat.`, "ok"))
     .catch((err) => { note(hbNote, String(err), "bad"); syncHeartbeat(); });
 });
 
@@ -913,6 +1295,21 @@ for (const [id, apply] of [["hb-apply", true], ["hb-dismiss", false]]) {
       settingsRequest("/settings/heartbeat/request", { apply }),
       apply ? "Applied." : "Dismissed.");
 }
+
+// The mode pill beside the message box: the same server setting as the
+// radios in Settings, one tap away.
+modePill.addEventListener("change", async () => {
+  const wanted = modePill.value;
+  modePill.disabled = true;
+  try {
+    await settingsRequest("/settings/chat-mode", { mode: wanted });
+  } catch (err) {
+    syncMode();
+    alert(friendlyError(err));
+  } finally {
+    modePill.disabled = false;
+  }
+});
 
 // A radio has nothing to confirm, so a pick applies straight away.
 for (const input of modeInputs) {
@@ -993,7 +1390,7 @@ function sdDetonate() {
   });
   sdLater(3000, () => {
     sdDisarm();
-    note(sdNote, "Self destruct aborted \u2014 Amadeus would rather keep existing.", "ok");
+    note(sdNote, `Self destruct aborted \u2014 ${displayName()} would rather keep existing.`, "ok");
   });
 }
 

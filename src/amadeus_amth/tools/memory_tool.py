@@ -58,11 +58,23 @@ def build_functions(lt_mem: LongTermMemory) -> dict:
             return "Error: the memory search failed (embedding failed)."
         if not memories:
             return "No relevant memories found."
-        return format_memories(memories)
+        return format_memories(memories, ids=True)
+
+    @_tool
+    def forget_memory(memory_id: str) -> str:
+        print(f"[memory] forget_memory: {memory_id!r}")
+        forgotten = lt_mem.delete(memory_id)
+        if forgotten is None:
+            return (
+                f"Error: no memory has the id '{memory_id}'. Find it with "
+                "retrieve_memory; the id is in [brackets]."
+            )
+        return f"Forgotten: {forgotten.text!r}."
 
     return {
         "save_memory": save_memory,
         "retrieve_memory": retrieve_memory,
+        "forget_memory": forget_memory,
     }
 
 
@@ -101,9 +113,10 @@ SCHEMAS = [
             "name": "retrieve_memory",
             "description": (
                 "Searches long-term memory for entries similar in meaning to a "
-                "query and returns the closest matches. Relevant memories are "
-                "already injected automatically each turn, so use this only to "
-                "look for something that was not surfaced."
+                "query and returns the closest matches, each with its [id]. "
+                "Relevant memories are already injected automatically each turn, "
+                "so use this to look for something that was not surfaced, or to "
+                "find the id of a memory to forget."
             ),
             "parameters": {
                 "type": "object",
@@ -118,6 +131,27 @@ SCHEMAS = [
                     },
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "forget_memory",
+            "description": (
+                "Deletes a long-term memory that is wrong or no longer true. Get "
+                "its id from retrieve_memory. To correct a fact, forget the wrong "
+                "one and save the right one."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "memory_id": {
+                        "type": "string",
+                        "description": "The id shown in [brackets] by retrieve_memory.",
+                    }
+                },
+                "required": ["memory_id"],
             },
         },
     },

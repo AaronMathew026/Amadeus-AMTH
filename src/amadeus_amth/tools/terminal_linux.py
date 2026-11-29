@@ -39,6 +39,7 @@ import time
 import uuid
 from pathlib import Path
 
+from .. import approvals
 from . import tmux
 from .workspace_tool import PROJECT_ROOT, WORKSPACE_ROOT
 
@@ -281,6 +282,28 @@ _MEDIUM_RULES = [
     _rule(rf"{_CMD_START}crontab\s+-r\b", "wipes the crontab"),
 ]
 
+# Allowed at MEDIUM and UNRESTRICTED, but only once the user has approved the
+# exact command (approvals.py). Often the right thing to run, always costly
+# when wrong. At UNRESTRICTED the MEDIUM rules above land here too, instead of
+# going through unasked. AMADEUS_CONFIRM_RISKY=0 turns the whole band off.
+CONFIRM_RISKY = (os.getenv("AMADEUS_CONFIRM_RISKY") or "1").strip().lower() not in ("0", "false", "no", "off")
+_ARGS = r"(?:[^\n;|&]*\s)?"
+_CONFIRM_RULES = [
+    _rule(rf"{_CMD_START}rm\s+{_ARGS}(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b", "deletes files recursively"),
+    _rule(rf"{_CMD_START}git\s+push\s+{_ARGS}(?:-f\b|--force)", "force-pushes, rewriting the remote's history"),
+    _rule(rf"{_CMD_START}git\s+reset\s+{_ARGS}--hard\b", "throws away uncommitted work (git reset --hard)"),
+    _rule(rf"{_CMD_START}git\s+clean\s+{_ARGS}-[a-zA-Z]*f", "deletes untracked files (git clean)"),
+    _rule(rf"{_CMD_START}git\s+branch\s+{_ARGS}-D\b", "force-deletes a git branch"),
+    _rule(rf"{_CMD_START}git\s+checkout\s+{_ARGS}(?:--\s+\.|\.)(?:\s|$)", "discards uncommitted changes"),
+    _rule(rf"{_CMD_START}(?:pkill|killall)\b", "kills processes by name"),
+    _rule(rf"{_CMD_START}kill\s+(?:-\S+\s+)*-(?:9|KILL|SIGKILL)\b", "force-kills a process"),
+    _rule(rf"{_CMD_START}find\b[^\n;|&]*\s-delete\b", "deletes every file a search matches"),
+    _rule(rf"{_CMD_START}find\b[^\n;|&]*-exec\s+rm\b", "deletes every file a search matches"),
+    _rule(rf"{_CMD_START}ch(?:mod|own)\s+{_ARGS}-[a-zA-Z]*R", "recursively changes ownership or permissions"),
+    _rule(rf"{_CMD_START}dd\b", "writes raw data with dd"),
+    _rule(rf"{_CMD_START}truncate\b", "truncates a file"),
+]
+
 
 class TerminalError(Exception):
     """A command the policy refused, or a session that is not there. Reported to
@@ -309,6 +332,40 @@ def _deny(command: str, rules) -> str | None:
         if pattern.search(command):
             return reason
     return None
+
+
+# The refusal text agent.py looks for to show the user an Approve / Deny card.
+APPROVAL_MARK = "NEEDS_APPROVAL"
+
+
+def risky_reason(command: str, level: AccessLevel | None = None) -> str | None:
+    """Why `command` needs the user's OK at `level`, or None if it doesn't."""
+    level = ACCESS_LEVEL if level is None else level
+    if not CONFIRM_RISKY or level is AccessLevel.RESTRICTED:
+        return None
+    reason = _deny(command, _CONFIRM_RULES)
+    if reason is None and level is AccessLevel.UNRESTRICTED:
+        reason = _deny(command, _MEDIUM_RULES)
+    return reason
+
+
+def _require_approval_if_risky(command: str, level: AccessLevel | None = None) -> None:
+    reason = risky_reason(command, level)
+    if reason is None or approvals.consume(command):
+        return
+    if approvals.interactive.get():
+        request_id = approvals.request(command, reason)
+        raise TerminalError(
+            f"{APPROVAL_MARK} [{request_id}]: this command {reason}, so it needs the "
+            "user's OK first. They've been shown Approve / Deny buttons. Stop here "
+            "and tell them in a line what it does and why. If they approve you'll "
+            "be told, and the exact same command will then run."
+        )
+    raise TerminalError(
+        f"this command {reason}, so it needs the user's approval, which can only "
+        "be given while they're chatting with you. Leave it until then (mention it "
+        "with send_message if it matters)."
+    )
 
 
 def check_command(command: str, level: AccessLevel | None = None) -> None:
@@ -342,6 +399,7 @@ def check_command(command: str, level: AccessLevel | None = None) -> None:
             )
 
     if level is not AccessLevel.RESTRICTED:
+        _require_approval_if_risky(command, level)
         return
 
     # RESTRICTED: no shell syntax, and an allowlist of read-only commands.
@@ -833,6 +891,7 @@ def terminal_send_keys(text: str, name: str = "main", enter: bool = True) -> str
     )
     if reason is not None:
         raise TerminalError(f"refused: this input {reason}.")
+    _require_approval_if_risky(text)
 
     if tmux.AVAILABLE:
         tmux.send(name, text, enter)

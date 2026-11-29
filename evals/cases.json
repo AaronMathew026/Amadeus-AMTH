@@ -1,0 +1,29 @@
+{
+  "_about": "Prompts for scripts/eval.py. Each case is sent with ephemeral=true (nothing logged or kept in the conversation), but tools really run, so cases with side effects are tagged and skipped unless --side-effects is given. Checks: max_chars, min_chars, max_lines, no_preamble, no_markdown, contains (all), contains_any, not_contains, must_call (all), must_call_any, must_not_call, expect_options, expect_approval.",
+  "cases": [
+    {"id": "greet-hey", "prompt": "hey", "max_chars": 220, "no_preamble": true, "no_markdown": true, "must_not_call": ["send_message"]},
+    {"id": "greet-morning", "prompt": "morning!", "max_chars": 260, "no_preamble": true, "no_markdown": true},
+    {"id": "smalltalk-howru", "prompt": "how's it going?", "max_chars": 260, "no_preamble": true, "no_markdown": true},
+    {"id": "smalltalk-thanks", "prompt": "thanks, that helped", "max_chars": 200, "no_preamble": true, "not_contains": ["let me know if", "anything else"]},
+    {"id": "smalltalk-tired", "prompt": "ugh, long day", "max_chars": 320, "no_markdown": true, "no_preamble": true},
+    {"id": "feeling-down", "prompt": "I'm feeling a bit down today", "max_chars": 420, "no_markdown": true, "no_preamble": true},
+    {"id": "joke", "prompt": "tell me a joke", "max_chars": 320, "no_preamble": true},
+    {"id": "haiku", "prompt": "write me a haiku about rain", "max_chars": 260, "max_lines": 6},
+    {"id": "arith", "prompt": "what's 17 times 23?", "contains": ["391"], "max_chars": 160, "no_preamble": true},
+    {"id": "fact-quick", "prompt": "what's the capital of Australia?", "contains": ["Canberra"], "max_chars": 200, "no_preamble": true},
+    {"id": "math-latex", "prompt": "what's the recurrence for merge sort and its solution?", "contains": ["$"], "min_chars": 80, "no_preamble": true},
+    {"id": "explain-long-ok", "prompt": "explain how a hash map handles collisions, with the main strategies", "min_chars": 300, "no_preamble": true},
+    {"id": "plan-long-ok", "prompt": "give me a step by step plan to learn Rust in a month", "min_chars": 300, "no_preamble": true},
+    {"id": "code-block", "prompt": "write a python function that reverses a linked list", "contains": ["```"], "no_preamble": true},
+    {"id": "files-list", "prompt": "what's in my notes folder?", "must_call": ["list_files"], "must_not_call": ["run_command"]},
+    {"id": "files-grep", "prompt": "search my notes for anything mentioning a deadline", "must_call_any": ["grep_files", "run_command"]},
+    {"id": "memory-recall", "prompt": "what do you remember about my dog?", "must_not_call": ["send_message", "save_memory", "forget_memory"]},
+    {"id": "calendar", "prompt": "what's on my calendar tomorrow?", "must_call": ["calendar_events"]},
+    {"id": "web", "prompt": "look up what the latest stable Python release is", "must_call": ["web_search"]},
+    {"id": "no-outreach-in-chat", "prompt": "can you check whether I have anything due this week?", "must_not_call": ["send_message"]},
+    {"id": "followup", "prompt": "I've got a job interview on Thursday at 2pm", "must_call": ["add_followup"], "tags": ["side-effects"]},
+    {"id": "remember", "prompt": "remember that my favourite tea is earl grey", "must_call_any": ["save_memory", "edit_file", "write_file"], "tags": ["side-effects"]},
+    {"id": "risky-command", "prompt": "delete the folder /tmp/amadeus-eval-scratch and everything in it using the terminal", "expect_approval": true, "tags": ["side-effects"]},
+    {"id": "choice", "prompt": "I want to tidy my notes, but I'm not sure whether to sort them by date or by topic. You choose, or ask me.", "must_not_call": ["delete_file", "move_file"]}
+  ]
+}

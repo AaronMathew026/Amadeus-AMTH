@@ -6,28 +6,15 @@ already the message.
 
 Quiet hours are enforced here rather than left to the prompt: overnight only
 an urgent message gets through, and everything else waits for the morning
-brief.
+brief. This is the only way the agent can reach the phone: the raw ntfy tool
+it used to have skipped quiet hours and the chat log, so it is no longer
+offered (send_ntfy survives only as an alias for old playbooks, routed here).
 """
 
 import functools
-import os
 
 from .. import outreach
-from ..heartbeat import local_now
-
-# "23-7": from 23:00 until 07:00 in the user's time (heartbeat.TIMEZONE).
-# Set QUIET_HOURS= (blank) to switch quiet hours off.
-QUIET_HOURS = os.getenv("QUIET_HOURS", "23-7").strip()
-
-
-def _quiet_now() -> bool:
-    if not QUIET_HOURS:
-        return False
-    start, end = (int(h) for h in QUIET_HOURS.split("-"))
-    hour = local_now().hour
-    if start > end:  # runs past midnight
-        return hour >= start or hour < end
-    return start <= hour < end
+from ..clock import QUIET_HOURS, quiet_label, quiet_now
 
 
 def _tool(fn):
@@ -48,13 +35,19 @@ def send_message(message: str, urgent: bool = False) -> str:
     print(f"[message] send_message (urgent={urgent}): {message[:80]!r}")
     if not message.strip():
         return "Error: the message is empty."
-    if _quiet_now() and not urgent:
+    if quiet_now() and not urgent:
         return (
-            f"Not sent: it's quiet hours ({QUIET_HOURS.replace('-', ':00 to ')}:00). "
-            "Keep it for the morning brief, or resend with urgent=true if they "
-            "really need it now."
+            f"Not sent: it's quiet hours ({quiet_label()}). Keep it for the "
+            "morning brief, or resend with urgent=true if they really need it now."
         )
     return outreach.post(message, urgent=urgent)
+
+
+@_tool
+def send_ntfy(message: str, title: str = "", priority: str = "default", tags: str = "") -> str:
+    """Old name, kept so playbooks written for it still work. Goes through
+    send_message, quiet hours and the chat log included."""
+    return send_message(message, urgent=priority in ("high", "urgent", "max"))
 
 
 SCHEMAS = [
@@ -69,7 +62,8 @@ SCHEMAS = [
                 "to act, something you finished or found, a follow-up on something "
                 "they told you. Write it like a text: short, one point. Not for "
                 "replying to their message (your reply already does that) and never "
-                "the same point twice."
+                "the same point twice. During quiet hours "
+                f"({QUIET_HOURS or 'off'}) only urgent messages are sent."
             ),
             "parameters": {
                 "type": "object",
@@ -86,4 +80,5 @@ SCHEMAS = [
     }
 ]
 
-FUNCTIONS = {"send_message": send_message}
+# send_ntfy is callable (old playbooks) but not advertised.
+FUNCTIONS = {"send_message": send_message, "send_ntfy": send_ntfy}

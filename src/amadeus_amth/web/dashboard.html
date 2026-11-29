@@ -12,7 +12,7 @@
 <header class="dash-head">
   <div class="brand">
     <img src="icon.svg" alt="">
-    <div><b>AMADEUS</b><small>DASHBOARD</small></div>
+    <div><b id="brand-name">AMADEUS</b><small>DASHBOARD</small></div>
   </div>
   <span class="sp"></span>
   <span class="dash-updated" id="updated">Loading…</span>
@@ -44,11 +44,34 @@
     <ul class="feed" id="beats"></ul>
   </section>
 
+  <section class="card">
+    <h2>Follow-ups</h2>
+    <p class="card-text" id="followups-note"></p>
+    <ul class="feed" id="followups"></ul>
+  </section>
+
+  <section class="card">
+    <h2>Waiting on you</h2>
+    <ul class="feed" id="approvals"></ul>
+    <h3>Reply ratings <small id="feedback-counts"></small></h3>
+    <ul class="feed" id="feedback"></ul>
+  </section>
+
   <section class="card wide">
     <h2>Memory</h2>
     <dl class="kv" id="memory"></dl>
     <h3>Core memory <small id="core-size"></small></h3>
-    <pre class="core" id="core"></pre>
+    <textarea class="core" id="core" spellcheck="false" aria-label="Core memory"></textarea>
+    <div class="row btns">
+      <button type="button" class="btn primary" id="core-save" disabled>Save core memory</button>
+      <span class="note" id="core-note" role="status"></span>
+    </div>
+    <h3>Long-term memories <small id="lt-count"></small></h3>
+    <div class="row">
+      <input type="search" id="lt-filter" placeholder="Filter memories…" aria-label="Filter long-term memories">
+      <button type="button" class="btn ghost" id="lt-load">Load</button>
+    </div>
+    <ul class="feed mem-list" id="lt-list"><li class="muted">Press Load to browse, edit and delete what's stored.</li></ul>
   </section>
 
   <section class="card">
@@ -64,6 +87,8 @@
   <section class="card">
     <h2>Connections</h2>
     <dl class="kv" id="connections"></dl>
+    <h3>Persona</h3>
+    <dl class="kv" id="persona"></dl>
   </section>
 </main>
 

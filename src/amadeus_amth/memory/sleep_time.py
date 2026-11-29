@@ -23,13 +23,14 @@ wander off doing things while the user is away.
 import asyncio
 import json
 
+from .. import feedback as feedback_log
 from . import core_memory
 
 # Only the tail of a long day goes in; it is what consolidation hasn't seen.
 TRANSCRIPT_CHARS = 30_000
 
 CONSOLIDATE_PROMPT = (
-    "You are Amadeus's sleep-time memory process. The user is away, so use the "
+    "You are your own sleep-time memory process. The user is away, so use the "
     "time the way a person's sleep consolidates their day: re-read what "
     "happened and reorganise what you know, so your next conversation starts "
     "from clean notes instead of raw transcript.\n\n"
@@ -45,7 +46,11 @@ CONSOLIDATE_PROMPT = (
     '- "facts": new durable facts for long-term memory, each one '
     "self-contained sentence that makes sense on its own, dated if "
     "time-bound. Only things worth knowing weeks from now; an empty list is "
-    "fine."
+    "fine.\n\n"
+    "If FEEDBACK is included, it is the user rating your replies. Turn any "
+    "lasting lesson in it (length, tone, format, what they found useful) into "
+    "a line under a 'How they like replies' heading in core memory, merged "
+    "with what is already there."
 )
 
 CONSOLIDATE_FORMAT = {
@@ -60,15 +65,17 @@ CONSOLIDATE_FORMAT = {
 
 def _transcript(turns: list[dict]) -> str:
     lines = [
-        f"[{t['time']}] {'User' if t['role'] == 'user' else 'Amadeus'}: {t['text']}"
+        f"[{t['time']}] {'User' if t['role'] == 'user' else 'You'}"
+        f"{' (reached out)' if t.get('proactive') else ''}: {t['text']}"
         for t in turns
     ]
     return "\n".join(lines)[-TRANSCRIPT_CHARS:]
 
 
-async def consolidate(agent, turns: list[dict]) -> str:
-    """Consolidate `turns` (chat-log turns) into core and long-term memory.
-    Returns a one-line summary of what changed, for the logs and dashboard."""
+async def consolidate(agent, turns: list[dict], feedback: list[dict] | None = None) -> str:
+    """Consolidate `turns` (chat-log turns), and any reply `feedback` given
+    since the last pass, into core and long-term memory. Returns a one-line
+    summary of what changed, for the logs and dashboard."""
     current = core_memory.read()
     # The persona files (IDENTITY.md, SOUL.md, USER.md) come along like on
     # every other run: who Amadeus is, and who the user is, shapes what is
@@ -83,7 +90,11 @@ async def consolidate(agent, turns: list[dict]) -> str:
             {"role": "system", "content": instructions},
             {
                 "role": "user",
-                "content": f"CORE MEMORY:\n{current or '(empty)'}\n\nCONVERSATION:\n{_transcript(turns)}",
+                "content": (
+                    f"CORE MEMORY:\n{current or '(empty)'}\n\n"
+                    f"CONVERSATION:\n{_transcript(turns) or '(nothing new)'}"
+                    + (f"\n\nFEEDBACK:\n{feedback_log.for_prompt(feedback)}" if feedback else "")
+                ),
             },
         ],
         format=CONSOLIDATE_FORMAT,
@@ -112,7 +123,9 @@ async def consolidate(agent, turns: list[dict]) -> str:
             added += 1
 
     summary = (
-        f"{len(turns)} turns read; core memory "
+        f"{len(turns)} turns read"
+        + (f", {len(feedback)} ratings" if feedback else "")
+        + "; core memory "
         f"{'rewritten' if new_core and new_core != current else 'unchanged'}; "
         f"{added} memories added, {updated} updated"
     )

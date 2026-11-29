@@ -1,5 +1,7 @@
 import asyncio
+import json
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -8,22 +10,24 @@ from dotenv import load_dotenv
 
 from amadeus_amth import gen_voice
 
-from . import deepthink, skills
+from . import approvals, chat_log, deepthink, followups, skills
+from .clock import local_now, stamp
 from .heartbeat import Heartbeat
 from .memory import core_memory
-from .memory.str_memory import STR_Memory
 from .memory.lt_memory import LongTermMemory, format_memories
+from .memory.str_memory import STR_Memory
+from .persona import DEFAULT_NAME, PERSONA_FILES, read_persona
 from .tools import (
+    ask_tool,
     calendar_tool,
+    followup_tool,
     heartbeat_tool,
     memory_tool,
     message_tool,
-    ntfy_tool,
     terminal_linux,
     web_tool,
 )
-from .tools.workspace_tool import FUNCTIONS, SCHEMAS, WORKSPACE_ROOT
-from datetime import datetime, timedelta
+from .tools.workspace_tool import FUNCTIONS, SCHEMAS
 
 load_dotenv()
 
@@ -48,19 +52,23 @@ TERMINAL_MODEL = os.getenv("TERMINAL_MODEL") or "beam:cloud"
 # a bigger one without touching the everyday chat.
 RESEARCH_MODEL = os.getenv("RESEARCH_MODEL") or DEFAULT_MODEL
 DEEPTHINK_MODEL = os.getenv("DEEPTHINK_MODEL") or DEFAULT_MODEL
+
+# No name in here on purpose: the persona files carry it. A base prompt that
+# said "You are Amadeus" next to an IDENTITY.md naming someone else left the
+# model arguing with itself about who it was.
 DEFAULT_SYSTEM_PROMPT = os.getenv("SYSTEM_PROMPT") or (
-    "You are Amadeus, the user's personal AI partner. Who you are — your "
-    "personality, voice and boundaries — is set out in IDENTITY.md and SOUL.md "
-    "below. Be that person in every reply; never fall back into a generic "
-    "assistant voice."
+    "You are the user's personal AI partner. Your name, personality, voice and "
+    "boundaries are set out in IDENTITY.md and SOUL.md below, and who the user "
+    "is in USER.md. Be that person in every reply; never fall back into a "
+    "generic assistant voice."
 )
 
 # How to sound in conversation. Lives next to FORMAT_GUIDE for the same
-# reason: the persona files say *who* Amadeus is, this says how a chat reply
-# should read, and a blank SYSTEM_PROMPT must not lose it.
+# reason: the persona files say *who* the agent is, this says how a chat reply
+# should be shaped, and a blank SYSTEM_PROMPT must not lose it.
 CONVERSATION_STYLE = (
     "How you talk: this is a chat, not a document. Write the way you would "
-    "actually text the user, in your own voice from SOUL.md.\n"
+    "actually text the user, in your own voice.\n"
     "- Message first, document second. Lead with the one thing that matters "
     "most, in a line or two, the way a text would. If there is more, give "
     "the essentials and offer the rest (\"want the full breakdown?\") rather "
@@ -77,41 +85,21 @@ CONVERSATION_STYLE = (
     "code, plans, research, step-by-step help, or reports on work you did. "
     "Then be as thorough as the task demands and use Markdown structure where "
     "it helps — but still lead with the answer, and still in your voice.\n"
-    "- Replies are also read aloud, so a short spoken-sounding reply is better "
-    "than a long written one whenever both would do.\n"
-    "Where these clash with your Voice section in SOUL.md, SOUL.md wins: "
-    "courteous and precise, just not long-winded."
+    "- Replies are also read aloud; a long one is cut to its opening when "
+    "spoken, so make the first sentence or two work on their own.\n"
+    "Your persona files decide your voice and personality; these rules decide "
+    "length and shape. Where they seem to pull apart, keep the persona's voice "
+    "at this length. Persona quirks are seasoning: use them where they fit "
+    "naturally, never as a checklist on every message."
 )
-
-# The persona files the agent keeps in its workspace. They are read into the
-# system prompt rather than left for the model to fetch with a tool: a tool
-# read sits in the conversation and is lost at the next condense, so the voice
-# drifted back to generic-assistant. Checked when the agent starts, and
-# re-read at the start of every run (a chat, a heartbeat beat, a routine) so
-# an edit lands without a restart and a missing file is noticed at once.
-PERSONA_FILES = ("IDENTITY.md", "SOUL.md", "USER.md")
-
-
-def read_persona() -> tuple[list[str], list[str]]:
-    """The persona files' text, in PERSONA_FILES order, and the names of any
-    that are missing or empty."""
-    persona, missing = [], []
-    for name in PERSONA_FILES:
-        try:
-            text = (WORKSPACE_ROOT / name).read_text(encoding="utf-8").strip()
-        except OSError:
-            text = ""
-        if text:
-            persona.append(text)
-        else:
-            missing.append(name)
-    return persona, missing
 
 # Only sent while a persona file is missing — the first-launch onboarding.
 ONBOARDING_MESSAGE = (
     "Some of your persona files are missing from the workspace: {missing}. "
-    "On the user's next message, ask them for the information needed to fill "
-    "them in, then write the files."
+    "Until IDENTITY.md names you, go by " + DEFAULT_NAME + ". On the user's "
+    "next message, ask them for the information needed to fill the missing "
+    "files in, then write them. (If they say the files exist, check with "
+    "list_files before asking again.)"
 )
 
 # What the web UI can render (web/app.js). Kept here rather than in .env so
@@ -140,17 +128,36 @@ PROACTIVE_GUIDE = (
     "phone notification if not). Use it, mostly from heartbeats, for what "
     "they'd want to hear without asking: a deadline while there's still time "
     "to act, something you finished or found, a follow-up on something they "
-    "told you (how the interview went, whether the bug is fixed), a short "
-    "check-in on a day that matters.\n"
+    "told you, a short check-in on a day that matters.\n"
     "- Earn every message: nothing routine, nothing they already know, never "
     "the same point twice, one message rather than several, as short as a "
     "text. A heartbeat with nothing worth saying stays silent.\n"
+    "- When they mention something with a time attached that you'd want to "
+    "ask about afterwards (an interview, an exam, a deadline, a trip), "
+    "add_followup for just after it. A heartbeat hands it back to you when "
+    "it's due; close it with resolve_followup once you've checked in.\n"
     "- You set your own pace: set_heartbeat changes how often you wake (more "
     "often on a busy day or while waiting on something, less overnight), and "
     "wake_me_in books one extra beat when you need to check back at a "
     "particular time.\n"
     "- The morning brief and the Sunday weekly digest arrive on their own "
-    "schedule; don't recreate them on heartbeats."
+    "schedule; don't recreate them on heartbeats.\n"
+    "- Assistant messages in the conversation that start with \"(reached "
+    "out HH:MM)\" are ones you sent first; never start a reply that way."
+)
+
+# How to use the tools that shape the conversation itself.
+TOOLS_GUIDE = (
+    "Working with tools:\n"
+    "- When you need the user to choose before you can go on and there are a "
+    "few concrete answers, use ask_user (they get buttons) instead of "
+    "guessing. Open questions and small talk go in your reply.\n"
+    "- Some terminal commands need the user's approval. If one comes back "
+    "asking for it, stop, say in a line what it does and why, and wait.\n"
+    "- Recalled memories come with each message. If one is wrong, forget_memory "
+    "it and save the correct fact.\n"
+    "- Before saying you can't find something, look: list_files, grep_files, "
+    "retrieve_memory."
 )
 
 # What the heartbeat sends itself on each beat. Editable from the settings
@@ -158,11 +165,12 @@ PROACTIVE_GUIDE = (
 DEFAULT_HOUSEKEEPING_PROMPT = os.getenv("HOUSEKEEPING_PROMPT") or (
     "Heartbeat. This is not a message from the user; it's your time to work "
     "for them unprompted. Look at what has changed: recent conversation, the "
-    "workspace, upcoming deadlines in core memory and long-term memory. Do any "
-    "useful housekeeping. Then decide whether anything is worth messaging "
-    "them about right now (send_message) and whether your heartbeat should "
-    "speed up or slow down. Your reply here is a private log line, not a "
-    "message to them: one or two sentences on what you did."
+    "workspace, upcoming deadlines in core memory and long-term memory, and "
+    "any follow-ups due. Do any useful housekeeping. Then decide whether "
+    "anything is worth messaging them about right now (send_message) and "
+    "whether your heartbeat should speed up or slow down. Your reply here is "
+    "a private log line, not a message to them: one or two sentences on what "
+    "you did."
 )
 
 # Research Mode: the tools for a structured, multi-source run and the
@@ -184,17 +192,29 @@ RESEARCH_ROUNDS = 40
 # matches are dropped by the store, so this is a ceiling, not a quota.
 AUTO_RECALL = 4
 
-# The long-term memory lookup embeds the user's message with bge-m3, which runs
-# on the CPU here and slows with the length of its input: ~0.5 s for 1,000
+# The long-term memory lookup embeds the query with bge-m3, which runs on the
+# CPU here and slows with the length of its input: ~0.5 s for 1,000
 # characters, ~6 s for 8,000. An attached file is inlined into the message, so
 # an upload alone could hold the reply up for seconds. The opening of a message
 # says what it is about, which is all the lookup needs.
 MEMORY_QUERY_CHARS = 1000
+# A reply this short ("yes", "do it", "the second one") says nothing on its
+# own; the lookup adds the end of the last reply it answers.
+SHORT_MESSAGE_CHARS = 60
+CONTEXT_TAIL_CHARS = 300
 
 # The mode a fresh process answers in; the settings panel switches it.
 DEFAULT_CHAT_MODE = "full"
 
 UNREACHABLE_REPLY = "I couldn't reach my model just now — please send that again in a moment."
+# When the model returns nothing twice. Said plainly: the old fallback re-sent
+# the last non-empty assistant turn on record, which could be the answer to an
+# earlier, different message.
+LOST_THREAD_REPLY = (
+    "I lost my train of thought on that one and came back with nothing. "
+    "Could you send it again?"
+)
+STOPPED_NOTE = "(The user stopped this reply before it finished.)"
 
 # The terminal mode shares its conversation with the full agent, so the history
 # it is sent can show calls to tools it does not have. Told up front, the model
@@ -206,6 +226,11 @@ TERMINAL_MODE_NOTE = (
     "show other tools (file, memory or notification tools); they are not "
     "available in this mode, so do not call them."
 )
+
+# How much of a tool call's arguments and result the web UI's tool cards get.
+CARD_ARGS_CHARS = 1500
+CARD_RESULT_CHARS = 2000
+APPROVAL_ID = re.compile(rf"{terminal_linux.APPROVAL_MARK} \[([0-9a-f]+)\]")
 
 
 @dataclass(frozen=True)
@@ -259,6 +284,25 @@ def visible_text(text):
     return strip_reasoning(text)
 
 
+def recall_query(base: list[dict], user_message: str) -> str:
+    """What the long-term memory lookup searches for. A short reply is
+    searched together with the end of the message it answers."""
+    query = user_message[:MEMORY_QUERY_CHARS]
+    if len(user_message.strip()) >= SHORT_MESSAGE_CHARS:
+        return query
+    last = next(
+        (m.get("content") for m in reversed(base)
+         if m.get("role") == "assistant" and isinstance(m.get("content"), str) and m["content"].strip()),
+        "",
+    )
+    return f"{last[-CONTEXT_TAIL_CHARS:]}\n{query}" if last else query
+
+
+def _short(value, limit: int) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str, indent=1)
+    return text if len(text) <= limit else text[:limit] + f"… [{len(text) - limit} more]"
+
+
 class _Preview:
     """Keeps a listener's view of the reply in step with the turn being written.
 
@@ -272,36 +316,59 @@ class _Preview:
     def __init__(self, on_event):
         self.on_event = on_event
         self.shown = ""
+        self.calls = 0  # tool calls so far this exchange, for the cards' ids
+
+    def emit(self, event: dict):
+        if self.on_event is not None:
+            self.on_event(event)
 
     def update(self, text):
         if self.on_event is None or text == self.shown:
             return
         if text.startswith(self.shown):
-            self.on_event({"type": "delta", "text": text[len(self.shown):]})
+            self.emit({"type": "delta", "text": text[len(self.shown):]})
         else:
-            self.on_event({"type": "replace", "text": text})
+            self.emit({"type": "replace", "text": text})
         self.shown = text
 
-    def tools(self, names, note=""):
+    def tools(self, calls, note="") -> int:
         """A turn ended in tool calls. Any text it wrote is not the reply but
-        an interim message ("let me look"), which is kept as a "note"."""
+        an interim message ("let me look"), which is kept as a "note". Returns
+        the id of the first call, for tool_result()."""
         self.shown = ""
-        if self.on_event is not None:
-            if note:
-                self.on_event({"type": "note", "text": note})
-            self.on_event({"type": "tools", "names": names})
+        first = self.calls
+        self.calls += len(calls)
+        if note:
+            self.emit({"type": "note", "text": note})
+        self.emit({
+            "type": "tools",
+            "names": [c.function.name for c in calls],
+            "calls": [
+                {"id": first + n, "name": c.function.name, "args": _short(c.function.arguments or {}, CARD_ARGS_CHARS)}
+                for n, c in enumerate(calls)
+            ],
+        })
+        return first
+
+    def tool_result(self, call_id: int, name: str, result: str):
+        self.emit({
+            "type": "tool_result", "id": call_id, "name": name,
+            "ok": not result.startswith("Error"), "result": _short(result, CARD_RESULT_CHARS),
+        })
 
     def status(self, text):
         """What a pipeline is doing while no reply text exists yet."""
-        if self.on_event is not None:
-            self.on_event({"type": "status", "text": text})
+        self.emit({"type": "status", "text": text})
 
 
 class Amadeus:
+    UNREACHABLE_REPLY = UNREACHABLE_REPLY
+
     def __init__(
         self,
         model: str = DEFAULT_MODEL,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        lt_mem: LongTermMemory | None = None,
     ):
         self.model = model
         self.client = ollama.AsyncClient()
@@ -314,7 +381,7 @@ class Amadeus:
         self.missing_persona = None
         self.system_prompt = self.build_system_prompt()
         self.str_mem = STR_Memory(self.system_prompt, self.model, self.client)
-        self.lt_mem = LongTermMemory()
+        self.lt_mem = lt_mem or LongTermMemory()
         # Started by app.py's lifespan; lives here because the agent's own
         # heartbeat tools act on it.
         self.heartbeat = Heartbeat()
@@ -330,18 +397,19 @@ class Amadeus:
                 model=model,
                 schemas=(
                     SCHEMAS + memory_tool.SCHEMAS + terminal_linux.SCHEMAS
-                    + ntfy_tool.SCHEMAS + message_tool.SCHEMAS + heartbeat_tool.SCHEMAS
-                    + web_tool.SCHEMAS + calendar_tool.SCHEMAS
+                    + message_tool.SCHEMAS + followup_tool.SCHEMAS + heartbeat_tool.SCHEMAS
+                    + web_tool.SCHEMAS + calendar_tool.SCHEMAS + ask_tool.SCHEMAS
                 ),
                 functions={
                     **FUNCTIONS,
                     **terminal_linux.FUNCTIONS,
                     **memory_functions,
-                    **ntfy_tool.FUNCTIONS,
                     **message_tool.FUNCTIONS,
+                    **followup_tool.FUNCTIONS,
                     **heartbeat_tool.build_functions(self.heartbeat),
                     **web_tool.FUNCTIONS,
                     **calendar_tool.FUNCTIONS,
+                    **ask_tool.FUNCTIONS,
                 },
             ),
             # A structured, multi-source run that ends in a cited report:
@@ -349,8 +417,8 @@ class Amadeus:
             "research": ChatMode(
                 label="Research",
                 model=RESEARCH_MODEL,
-                schemas=web_tool.SCHEMAS + SCHEMAS + memory_tool.SCHEMAS,
-                functions={**web_tool.FUNCTIONS, **FUNCTIONS, **memory_functions},
+                schemas=web_tool.SCHEMAS + SCHEMAS + memory_tool.SCHEMAS + ask_tool.SCHEMAS,
+                functions={**web_tool.FUNCTIONS, **FUNCTIONS, **memory_functions, **ask_tool.FUNCTIONS},
                 note=RESEARCH_MODE_NOTE,
                 rounds=RESEARCH_ROUNDS,
             ),
@@ -374,6 +442,29 @@ class Amadeus:
             ),
         }
         self.chat_mode = DEFAULT_CHAT_MODE
+        self._seed_from_log()
+
+    def _seed_from_log(self):
+        """Pick today's conversation back up after a restart. Short-term memory
+        lives in the process, so a restart used to leave the model with no
+        idea what the chat on the user's screen had been about."""
+        try:
+            turns = chat_log.read_log()
+        except Exception as e:
+            print(f"[agent] Could not read today's chat log: {e!r}")
+            return
+        day = local_now().date().isoformat()
+        messages = []
+        for t in turns:
+            if t["role"] == "user":
+                messages.append({"role": "user", "content": f"[{day} {t['time']}] {t['text']}"})
+            elif t["proactive"]:
+                messages.append({"role": "assistant", "content": f"(reached out {t['time']}) {t['text']}"})
+            else:
+                messages.append({"role": "assistant", "content": t["text"]})
+        kept = self.str_mem.seed(messages)
+        if kept:
+            print(f"[agent] Picked up {kept} messages from today's chat log.")
 
     def build_system_prompt(self) -> str:
         """Assemble the system prompt, persona files included.
@@ -386,11 +477,12 @@ class Amadeus:
         self._report_persona(missing)
 
         parts = [self.base_prompt, *persona, core_memory.prompt_section(),
-                 CONVERSATION_STYLE, PROACTIVE_GUIDE, FORMAT_GUIDE,
-                 skills.prompt_section(), terminal_linux.describe_access()]
+                 followups.prompt_section(), CONVERSATION_STYLE, PROACTIVE_GUIDE,
+                 TOOLS_GUIDE, FORMAT_GUIDE, skills.prompt_section(),
+                 terminal_linux.describe_access()]
         if missing:
             parts.append(ONBOARDING_MESSAGE.format(missing=", ".join(missing)))
-        return "\n\n".join(parts)
+        return "\n\n".join(p for p in parts if p)
 
     def persona_text(self) -> str:
         """The persona files, freshly read, for model calls that don't go
@@ -404,27 +496,25 @@ class Amadeus:
         of missing files changes (one deleted, or written back)."""
         if missing == self.missing_persona:
             return
+        from .tools.workspace_tool import WORKSPACE_ROOT
         if missing:
-            print(f"[agent] Persona files missing or empty: {', '.join(missing)}; "
-                  "the agent will ask the user to fill them in.")
+            print(f"[agent] Persona files missing or empty in {WORKSPACE_ROOT}: "
+                  f"{', '.join(missing)}; the agent will ask the user to fill them in.")
         else:
-            print(f"[agent] Persona loaded: {', '.join(PERSONA_FILES)}.")
+            print(f"[agent] Persona loaded from {WORKSPACE_ROOT}: {', '.join(PERSONA_FILES)}.")
         self.missing_persona = missing
 
     def refresh_system_prompt(self):
-        """Re-read the persona files (and core memory and the skills index)
-        before a run. chat() calls this first, so every chat, beat and routine
-        starts from the files as they are on disk now."""
+        """Re-read the persona files (and core memory, follow-ups and the
+        skills index) before a run. chat() calls this first, so every chat,
+        beat and routine starts from the files as they are on disk now."""
         self.system_prompt = self.build_system_prompt()
         self.str_mem.memory[0] = {"role": "system", "content": self.system_prompt}
 
-    def fetch_STR_memory(self):
-        pass
     def change_iterations(self, new_iterations: int) -> int:
         """Change the maximum number of iterations for the chat loop."""
         self.max_iterations = new_iterations
         return self.max_iterations
-
 
     def change_housekeeping_prompt(self, new_prompt: str) -> str:
         """Replace the directive the heartbeat sends itself each beat.
@@ -470,16 +560,24 @@ class Amadeus:
                 f"Available: {', '.join(functions)}."
             )
         try:
-            return str(function(**arguments))
+            return str(function(**(arguments or {})))
         except Exception as e:  # usually the model passing the wrong arguments
             return f"Error: {name} failed: {e}"
 
+    async def remember_sent(self, sent: list):
+        """Put messages sent unprompted (heartbeats, routines) into the
+        conversation, so a reply to one doesn't arrive out of nowhere.
+        `sent` is outreach's [(time, text), ...]."""
+        if sent:
+            await self.str_mem.commit([
+                {"role": "assistant", "content": f"(reached out {at:%H:%M}) {text}"}
+                for at, text in sent
+            ])
+
     # glm-family thinking models occasionally spend their wrap-up turn on
     # reasoning and return an empty content field — the 2026-09-15 empty
-    # replies (POST /chat 200 OK, nothing rendered). Recovery ladder: one
-    # retry with an explicit answer-as-content nudge, then the last
-    # non-empty assistant turn on record, then a spoken last resort.
-    # Never ship an empty string.
+    # replies (POST /chat 200 OK, nothing rendered). Recovery: one retry with
+    # an explicit answer-as-content nudge, then an honest "lost my thread".
     EMPTY_REPLY_NUDGE = (
         "Your previous response arrived with no message content. Reply now "
         "with your final answer as plain message content — no tool calls, "
@@ -503,11 +601,11 @@ class Amadeus:
     #
     # The turn is streamed and put back together here: `preview` gets to show
     # the text while it is being written, and every caller still receives one
-    # whole Message. Streaming changes when the words arrive, not what they
-    # are — same model, same prompt, same reply.
+    # whole Message.
     #
     # `format` is a JSON schema the reply must follow, for the callers that
-    # want structured output (sleep-time consolidation, the DeepThink judge).
+    # want structured output (sleep-time consolidation, the DeepThink judge,
+    # the heartbeat's triage).
     async def call_model(self, model, messages, tools=None, preview=None, format=None):
         for attempt in (1, 2):
             content, thinking, tool_calls = "", "", []
@@ -529,6 +627,8 @@ class Amadeus:
                     thinking=thinking or None,
                     tool_calls=tool_calls or None,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 print(f"[agent] Model call failed (attempt {attempt}/2): {e!r}")
                 if attempt == 1:
@@ -546,8 +646,6 @@ class Amadeus:
             f"[agent] Empty model reply — content empty, thinking={len(thinking)} chars. "
             f"Head: {thinking[:300]!r}"
         )
-        print("[agent] Retrying once with an explicit answer-as-content nudge.")
-
         retry = await self.call_model(
             model,
             context + [{"role": "user", "content": self.EMPTY_REPLY_NUDGE}],
@@ -558,18 +656,8 @@ class Amadeus:
             if retried.strip():
                 print("[agent] Retry recovered the reply.")
                 return retried
-
-        print("[agent] Retry gave nothing — falling back to last non-empty assistant turn.")
-        for past in reversed(context):
-            if past.get("role") != "assistant":
-                continue
-            recovered = strip_reasoning(past.get("content") or "")
-            if recovered.strip():
-                return recovered
-        return (
-            "(My model returned an empty reply twice and I had nothing usable on "
-            "record — please send that again.)"
-        )
+        print("[agent] Retry gave nothing either.")
+        return LOST_THREAD_REPLY
 
     async def chat(
         self,
@@ -577,15 +665,25 @@ class Amadeus:
         speak: bool = True,
         mode: str | None = None,
         on_event=None,
+        *,
+        commit: bool = True,
+        recall: bool = True,
+        interactive: bool = False,
     ):
         """Answer the user, letting the model use its mode's tools as it goes.
 
         `mode` is a key of self.modes, and defaults to the one picked in the
         settings panel. `on_event`, if given, is called with each change to
-        the reply as it streams in (see _Preview).
+        the reply as it streams in (see _Preview), plus "options" when the
+        reply asks the user to pick and "approval" when a command waits for
+        their OK.
 
-        `speak=False` skips voice generation — the heartbeat has no listener,
-        and the TTS round-trips would only overwrite the user's last audio.
+        `commit=False` runs on a copy of the conversation and leaves it as it
+        was: heartbeats and routines, and evals. `recall=False` skips the
+        long-term memory lookup. `interactive` is True for a live chat, where
+        ask_user and approvals can be answered.
+
+        `speak=False` skips voice generation — the heartbeat has no listener.
         The voice is generated in the background: the reply is returned as
         soon as it is written, not once it has been spoken."""
         mode = self.modes[mode or self.chat_mode]
@@ -593,37 +691,53 @@ class Amadeus:
         # The loop talks to the model on top of `base`, a snapshot of shared
         # memory, and keeps its own turns in `turns` until the exchange is
         # finished. The heartbeat and a user /chat share one agent and
-        # one STR_Memory; when two chats appended turns to it mid-flight, the
-        # contexts they later sent could interleave — tool results stranded
-        # after another chat's user turn, or an unanswered tool-call turn cut
-        # off by a condense — and Ollama rejects such sequences outright.
-        # A finished exchange, committed in one piece, can never split.
+        # one STR_Memory; a finished exchange, committed in one piece, can
+        # never interleave with another's in-flight turns.
         self.refresh_system_prompt()
         base = self.str_mem.get_memory()
         if mode.note:
             # This chat's copy only; shared memory keeps the plain prompt.
             base[0] = {"role": "system", "content": f"{self.system_prompt}\n\n{mode.note}"}
-        timestamp = str(datetime.now())
-        # Sync Ollama + Chroma calls: off the event loop so /health and other
-        # requests are not frozen while the embedding runs.
-        memories = await asyncio.to_thread(
-            self.lt_mem.retrieve_memory, user_message[:MEMORY_QUERY_CHARS], AUTO_RECALL
-        )
-        if memories:
-            user_message += f"\n\nContext from long-term memory:\n{format_memories(memories)}"
-        turns = [{"role": "user", "content": f"[{timestamp}] {user_message}"}]
+        turns = [{"role": "user", "content": f"[{stamp()}] {user_message}"}]
 
-        if mode.pipeline is not None:
-            reply = strip_reasoning(await mode.pipeline(self, mode.model, base + turns, preview) or "")
-            if not reply.strip():
-                return UNREACHABLE_REPLY
-            return await self._finish(turns, reply, speak)
+        # Recalled memories ride along with this exchange's requests but are
+        # not committed: saved into the conversation, the same facts piled up
+        # in context message after message.
+        recalled = ""
+        if recall:
+            # Sync Ollama + Chroma calls: off the event loop so /health and
+            # other requests are not frozen while the embedding runs.
+            memories = await asyncio.to_thread(
+                self.lt_mem.retrieve_memory, recall_query(base, user_message), AUTO_RECALL
+            )
+            if memories:
+                recalled = f"\n\n[Context from your long-term memory, not from the user:\n{format_memories(memories)}]"
 
+        def context(*extra):
+            first = {**turns[0], "content": turns[0]["content"] + recalled}
+            return base + [first] + turns[1:] + list(extra)
+
+        token = approvals.interactive.set(interactive)
+        try:
+            if mode.pipeline is not None:
+                reply = strip_reasoning(await mode.pipeline(self, mode.model, context(), preview) or "")
+                if not reply.strip():
+                    return UNREACHABLE_REPLY
+                return await self._finish(turns, reply, speak, commit)
+            return await self._tool_loop(mode, turns, context, preview, speak, commit, interactive)
+        except asyncio.CancelledError:
+            # The user pressed stop. Keep a trace so the next message isn't
+            # answered as if this one had never been sent.
+            if commit:
+                await self.str_mem.commit([turns[0], {"role": "assistant", "content": STOPPED_NOTE}])
+            raise
+        finally:
+            approvals.interactive.reset(token)
+
+    async def _tool_loop(self, mode, turns, context, preview, speak, commit, interactive) -> str:
         rounds = mode.rounds or self.max_iterations
         for _ in range(rounds):
-            message = await self.call_model(
-                mode.model, base + turns, tools=mode.schemas, preview=preview
-            )
+            message = await self.call_model(mode.model, context(), tools=mode.schemas, preview=preview)
             if message is None:
                 # Nothing is committed: an exchange that never got an answer
                 # stays out of the context window instead of leaving a
@@ -633,10 +747,8 @@ class Amadeus:
 
             # No tool calls means this is the actual reply to the user.
             if not message.tool_calls:
-                reply = await self._finalize_reply(
-                    message, base + turns, mode.model, preview
-                )
-                return await self._finish(turns, reply, speak)
+                reply = await self._finalize_reply(message, context(), mode.model, preview)
+                return await self._finish(turns, reply, speak, commit)
 
             # The model's turn joins this chat's local exchange so that on the
             # next pass it can see the tool calls it just asked for.
@@ -644,35 +756,37 @@ class Amadeus:
             if "content" in turn:
                 turn["content"] = strip_reasoning(turn["content"])
             turns.append(turn)
-            preview.tools(
-                [call.function.name for call in message.tool_calls],
-                note=(turn.get("content") or "").strip(),
-            )
+            calls = message.tool_calls
+            first_id = preview.tools(calls, note=(turn.get("content") or "").strip())
+
+            # In a live chat ask_user ends the turn with the question; the
+            # other calls in the same turn still run first.
+            asked = next((c for c in calls if c.function.name == "ask_user"), None) if interactive else None
+
+            def run(call):
+                if call is asked:
+                    return asyncio.sleep(0, ask_tool.ANSWER_WAITING)
+                return asyncio.to_thread(self.run_tool, call.function.name, call.function.arguments, mode.functions)
 
             # Tools block on shells, pty waits and file IO — run them in worker
             # threads so /chat and /health keep answering while a long command
             # runs, and run a turn's calls together instead of one by one.
             # gather returns results in call order, so the tool turns still
             # line up with the calls that asked for them.
-            results = await asyncio.gather(
-                *(
-                    asyncio.to_thread(
-                        self.run_tool,
-                        call.function.name,
-                        call.function.arguments,
-                        mode.functions,
-                    )
-                    for call in message.tool_calls
-                )
-            )
-            for call, content in zip(message.tool_calls, results):
-                turns.append(
-                    {
-                        "role": "tool",
-                        "tool_name": call.function.name,
-                        "content": content,
-                    }
-                )
+            results = await asyncio.gather(*(run(c) for c in calls))
+            for n, (call, content) in enumerate(zip(calls, results)):
+                turns.append({"role": "tool", "tool_name": call.function.name, "content": content})
+                preview.tool_result(first_id + n, call.function.name, content)
+                self._announce_approval(content, preview, interactive)
+
+            if asked is not None:
+                arguments = asked.function.arguments or {}
+                question = str(arguments.get("question") or "").strip() or "Which would you like?"
+                options = ask_tool.clean_options(arguments.get("options"))
+                preview.update(question)
+                if options:
+                    preview.emit({"type": "options", "options": options})
+                return await self._finish(turns, question, speak, commit, options=options)
 
         # The cap ran out mid-task. Often the work is already done and the last
         # round was only a closing tool call (a memory write, a log), so the
@@ -682,31 +796,41 @@ class Amadeus:
         # result never ends up last in memory.
         print(f"[agent] Hit the {rounds}-round cap — asking for a final answer.")
         message = await self.call_model(
-            mode.model,
-            base + turns + [{"role": "user", "content": self.CAP_REACHED_NUDGE}],
-            preview=preview,
+            mode.model, context({"role": "user", "content": self.CAP_REACHED_NUDGE}), preview=preview,
         )
-        reply = ""
-        if message is not None:
-            reply = strip_reasoning(message.content or "")
+        reply = strip_reasoning(message.content or "") if message is not None else ""
         if not reply.strip():
             reply = f"Stopped after {rounds} rounds of tool calls without reaching an answer."
-        return await self._finish(turns, reply, speak)
+        return await self._finish(turns, reply, speak, commit)
 
-    async def _finish(self, turns: list, reply: str, speak: bool) -> str:
+    @staticmethod
+    def _announce_approval(result: str, preview: _Preview, interactive: bool):
+        """A command came back waiting for the user's OK: show them the card."""
+        if not interactive:
+            return
+        match = APPROVAL_ID.search(result)
+        request = approvals.get(match[1]) if match else None
+        if request:
+            preview.emit({"type": "approval", **{k: request[k] for k in ("id", "command", "reason")}})
+
+    async def _finish(self, turns: list, reply: str, speak: bool, commit: bool = True,
+                      options: list[str] | None = None) -> str:
         """Close the exchange with `reply`: commit it to memory in one piece,
         start its voice in the background, and hand it back.
 
         Interim text on the tool-call turns ("let me check") is dropped from
         what is committed: it helped the model keep its thread during the
         exchange, the user has seen it in the chat, and the next exchange
-        only needs the calls, their results and the reply."""
-        turns.append({"role": "assistant", "content": reply})
-        await self.str_mem.commit([
-            {**turn, "content": ""}
-            if turn.get("role") == "assistant" and turn.get("tool_calls") else turn
-            for turn in turns
-        ])
+        only needs the calls, their results and the reply. Tool results are
+        trimmed on the way in (str_memory.compact)."""
+        remembered = reply + (f"\n(Options offered: {' / '.join(options)})" if options else "")
+        turns.append({"role": "assistant", "content": remembered})
+        if commit:
+            await self.str_mem.commit([
+                {**turn, "content": ""}
+                if turn.get("role") == "assistant" and turn.get("tool_calls") else turn
+                for turn in turns
+            ])
         if speak:
             gen_voice.speak(reply)
         return reply
