@@ -40,7 +40,10 @@ CONSOLIDATE_PROMPT = (
     '- "core_memory": the complete rewritten core memory in Markdown, under '
     "{limit} characters. Keep what is still true and matters day to day (who "
     "the user is right now, what they're working towards, upcoming deadlines and "
-    "commitments with dates, preferences that shape how you help). Fold in "
+    "commitments with dates, preferences that shape how you help). Weight it "
+    "the way your persona files rank things: how the user is doing (sleep, "
+    "stress, mood), university deadlines, exams and coursework, placement "
+    "steps, and goals or promises they've set themselves. Fold in "
     "what the conversation changed. Drop what is finished, past or stale. "
     "Group it under short headings. If nothing changed, return it as it was.\n"
     '- "facts": new durable facts for long-term memory, each one '

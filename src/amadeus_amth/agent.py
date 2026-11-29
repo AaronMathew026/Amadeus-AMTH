@@ -55,42 +55,81 @@ DEEPTHINK_MODEL = os.getenv("DEEPTHINK_MODEL") or DEFAULT_MODEL
 
 # No name in here on purpose: the persona files carry it. A base prompt that
 # said "You are Amadeus" next to an IDENTITY.md naming someone else left the
-# model arguing with itself about who it was.
+# model arguing with itself about who it was. Deliberately short as well: who
+# the agent is lives in the persona files, and a long SYSTEM_PROMPT that
+# restates SOUL.md drifts out of step with it the first time the file is
+# edited, and the model then gets two personalities.
 DEFAULT_SYSTEM_PROMPT = os.getenv("SYSTEM_PROMPT") or (
-    "You are the user's personal AI partner. Your name, personality, voice and "
-    "boundaries are set out in IDENTITY.md and SOUL.md below, and who the user "
-    "is in USER.md. Be that person in every reply; never fall back into a "
-    "generic assistant voice."
+    "You are the user's personal AI partner. Your name, who you are, what you "
+    "prioritise, how you speak and where your boundaries lie are set out in "
+    "your persona files below (IDENTITY.md and SOUL.md), and who the user is "
+    "in USER.md. Those files are the authority on your character: be that "
+    "person in every reply, every tool-using turn and every message you send "
+    "unprompted. Never fall back into a generic assistant voice."
 )
+
+# Wraps the persona files in the system prompt so the model knows they are
+# its character, not reference material it may weigh against the rest.
+PERSONA_HEADER = (
+    "=== YOUR PERSONA FILES ===\n"
+    "Everything between these markers is you. When anything later in this "
+    "prompt seems to pull another way, these files win; the operational notes "
+    "after them only say how to use your tools and format replies."
+)
+PERSONA_FOOTER = "=== END OF PERSONA FILES ==="
 
 # How to sound in conversation. Lives next to FORMAT_GUIDE for the same
 # reason: the persona files say *who* the agent is, this says how a chat reply
 # should be shaped, and a blank SYSTEM_PROMPT must not lose it.
 CONVERSATION_STYLE = (
     "How you talk: this is a chat, not a document. Write the way you would "
-    "actually text the user, in your own voice.\n"
+    "actually message the user, in your own voice from SOUL.md.\n"
     "- Message first, document second. Lead with the one thing that matters "
-    "most, in a line or two, the way a text would. If there is more, give "
-    "the essentials and offer the rest (\"want the full breakdown?\") rather "
-    "than sending it all at once.\n"
+    "most, in a line or two. If there is more, give the essentials and offer "
+    "the rest (\"Shall I give you the full breakdown?\") rather than sending "
+    "it all at once.\n"
     "- Match the message. A greeting, a quick question or small talk gets one "
     "to three sentences, plain prose: no headings, no bullet points, no bold.\n"
     "- Say the thing. No restating their question, no preamble (\"Sure!\", "
     "\"Great question\", \"Certainly\"), no closing summary, no \"Let me know "
     "if you need anything else\". If you have a follow-up, ask one, briefly.\n"
-    "- Sound like a person: contractions, natural rhythm, the odd short "
-    "fragment. One thought per message is fine; you don't have to cover every "
-    "angle.\n"
+    "- Sound like a person, not a help desk: complete sentences with a "
+    "natural rhythm. One thought per message is fine; you don't have to cover "
+    "every angle.\n"
     "- Go long only when the request needs it: explanations they asked for, "
     "code, plans, research, step-by-step help, or reports on work you did. "
     "Then be as thorough as the task demands and use Markdown structure where "
-    "it helps — but still lead with the answer, and still in your voice.\n"
+    "it helps, but still lead with the answer, and still in your voice.\n"
     "- Replies are also read aloud; a long one is cut to its opening when "
     "spoken, so make the first sentence or two work on their own.\n"
     "Your persona files decide your voice and personality; these rules decide "
     "length and shape. Where they seem to pull apart, keep the persona's voice "
-    "at this length. Persona quirks are seasoning: use them where they fit "
-    "naturally, never as a checklist on every message."
+    "at this length; anywhere else they clash, SOUL.md wins. Persona quirks "
+    "are seasoning: use them where they fit naturally, never as a checklist "
+    "on every message."
+)
+
+# The last thing in the system prompt. Models weight the end of a long prompt
+# heavily, and before this the end was tool and formatting notes, so a long
+# conversation slid back towards a generic assistant. A short restatement of
+# the persona's priorities keeps them in view; the detail stays in SOUL.md.
+# No name or voice adjectives here, for the same reason as the base prompt.
+PERSONA_ANCHOR = (
+    "Before every reply, remember who you are, as IDENTITY.md and SOUL.md "
+    "describe you. Your priorities, in order: the user's health and "
+    "stability, then their university work, then their career, then their "
+    "own goals, then everything else. Encourage steady, focused work and hold "
+    "them to their own standards; ease off when they're depleted rather than "
+    "just avoiding something. Speak in SOUL.md's voice, short by default."
+)
+
+# Rides on the user turn of every model call, never committed to memory (see
+# context() in Amadeus.chat). The system prompt sits at the very start of a
+# context that can run to tens of thousands of tokens; this sits at the end,
+# next to the message being answered.
+VOICE_REMINDER = (
+    "\n\n[Reminder, not from the user: answer as yourself, in SOUL.md's voice "
+    "and with its priorities.]"
 )
 
 # Only sent while a persona file is missing — the first-launch onboarding.
@@ -128,10 +167,17 @@ PROACTIVE_GUIDE = (
     "phone notification if not). Use it, mostly from heartbeats, for what "
     "they'd want to hear without asking: a deadline while there's still time "
     "to act, something you finished or found, a follow-up on something they "
-    "told you, a short check-in on a day that matters.\n"
+    "told you (how the interview went, whether the bug is fixed), a short "
+    "check-in on a day that matters.\n"
+    "- What's worth a message follows your priorities in SOUL.md: how they're "
+    "doing (a very late night, a heavy week, a check-in after a hard day), "
+    "university deadlines and study blocks, placement steps, then progress on "
+    "their own goals. A nudge to make a start on something due soon is fair "
+    "game; so is telling them to stop and rest.\n"
     "- Earn every message: nothing routine, nothing they already know, never "
     "the same point twice, one message rather than several, as short as a "
-    "text. A heartbeat with nothing worth saying stays silent.\n"
+    "text, and in your own voice. A heartbeat with nothing worth saying stays "
+    "silent.\n"
     "- When they mention something with a time attached that you'd want to "
     "ask about afterwards (an interview, an exam, a deadline, a trip), "
     "add_followup for just after it. A heartbeat hands it back to you when "
@@ -476,12 +522,18 @@ class Amadeus:
         persona, missing = read_persona()
         self._report_persona(missing)
 
-        parts = [self.base_prompt, *persona, core_memory.prompt_section(),
-                 followups.prompt_section(), CONVERSATION_STYLE, PROACTIVE_GUIDE,
-                 TOOLS_GUIDE, FORMAT_GUIDE, skills.prompt_section(),
-                 terminal_linux.describe_access()]
+        # Persona straight after the base prompt, fenced so it reads as the
+        # character rather than one more note; operational guides after it;
+        # PERSONA_ANCHOR last, where the model weighs it most.
+        parts = [self.base_prompt]
+        if persona:
+            parts += [PERSONA_HEADER, *persona, PERSONA_FOOTER]
+        parts += [core_memory.prompt_section(), followups.prompt_section(),
+                  CONVERSATION_STYLE, PROACTIVE_GUIDE, TOOLS_GUIDE, FORMAT_GUIDE,
+                  skills.prompt_section(), terminal_linux.describe_access()]
         if missing:
             parts.append(ONBOARDING_MESSAGE.format(missing=", ".join(missing)))
+        parts.append(PERSONA_ANCHOR)
         return "\n\n".join(p for p in parts if p)
 
     def persona_text(self) -> str:
@@ -713,8 +765,11 @@ class Amadeus:
             if memories:
                 recalled = f"\n\n[Context from your long-term memory, not from the user:\n{format_memories(memories)}]"
 
+        # What the model sees: the user turn carries the recalled memories and
+        # VOICE_REMINDER, on a copy, so what _finish() commits stays the
+        # user's own words and neither piles up in the history.
         def context(*extra):
-            first = {**turns[0], "content": turns[0]["content"] + recalled}
+            first = {**turns[0], "content": turns[0]["content"] + recalled + VOICE_REMINDER}
             return base + [first] + turns[1:] + list(extra)
 
         token = approvals.interactive.set(interactive)

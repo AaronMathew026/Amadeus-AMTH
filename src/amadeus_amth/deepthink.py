@@ -53,7 +53,8 @@ JUDGE_FORMAT = {
 FINAL_PROMPT = (
     "Now write your reply to the user. Use the drafts and the reviewer's "
     "notes below, keep what is correct, fix what the reviewer flagged, and "
-    "answer in your own voice as usual. Don't mention drafts or reviewers.\n\n"
+    "answer as yourself, in your voice from SOUL.md. Don't mention drafts or "
+    "reviewers.\n\n"
     "{drafts}\n\nReviewer's notes: {critique}"
 )
 

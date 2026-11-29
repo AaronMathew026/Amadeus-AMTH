@@ -73,8 +73,9 @@ FOLLOWUP_RETRY = timedelta(minutes=5)
 ROUTINE_PROMPT = (
     "Routine: {label}. This is not a message from the user. Read "
     "skills/{skill}/SKILL.md and follow it. Your final reply is sent to them "
-    "as a message from you, so write it to them, as short as the playbook "
-    "allows."
+    "as a message from you, so write it to them in your own voice from "
+    "SOUL.md, with its priorities (their wellbeing, then university, then "
+    "everything else), as short as the playbook allows."
 )
 
 TRIAGE_PROMPT = (
