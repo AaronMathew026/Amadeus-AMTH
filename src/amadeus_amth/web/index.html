@@ -39,6 +39,31 @@
       <div><dt>NEXT BEAT</dt><dd id="t-beat">—</dd></div>
     </dl>
 
+    <!-- The user's own shortcuts, saved on the server (quick_links.py). On a
+         phone the section opens as a dropdown from the Links button. -->
+    <button type="button" class="tool-btn" id="ql-toggle" aria-label="Quick links" aria-controls="quick-links" aria-expanded="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>
+      <span>Links</span>
+    </button>
+    <section class="quick-links" id="quick-links" aria-labelledby="ql-title">
+      <div class="ql-head">
+        <span class="label" id="ql-title">Quick links</span>
+        <button type="button" class="ql-btn" id="ql-edit" aria-pressed="false" title="Edit, reorder or remove links">Edit</button>
+        <button type="button" class="ql-btn" id="ql-add" aria-label="Add a quick link" title="Add a link">+</button>
+      </div>
+      <ul class="ql-list" id="ql-list"></ul>
+      <p class="ql-empty" id="ql-empty" hidden>No links yet. Press + to add one.</p>
+      <form class="ql-form" id="ql-form" hidden>
+        <input type="text" id="ql-label" placeholder="Name" maxlength="40" autocomplete="off" required aria-label="Link name">
+        <input type="text" id="ql-url" placeholder="https://…" maxlength="2000" autocomplete="off" inputmode="url" required aria-label="Link address">
+        <div class="ql-form-row">
+          <button type="submit" class="btn primary small" id="ql-save">Save</button>
+          <button type="button" class="btn ghost small" id="ql-cancel">Cancel</button>
+        </div>
+        <p class="note" id="ql-note" role="status"></p>
+      </form>
+    </section>
+
     <div class="grow"></div>
 
     <button type="button" class="tool-btn" id="history-btn" aria-label="History" aria-haspopup="dialog" aria-expanded="false">
@@ -63,7 +88,7 @@
     <main id="log" aria-live="polite">
       <div class="empty" id="empty">
         <h2 id="empty-title">Amadeus online</h2>
-        <p>Awaiting input. Type below, drop a file anywhere, or start from a prompt:</p>
+        <p>Awaiting input. Type below, drop or paste a file or image, or start from a prompt:</p>
         <div class="chips">
           <button type="button" class="chip">What's on my plate today?</button>
           <button type="button" class="chip">What do you remember about me?</button>
@@ -93,7 +118,7 @@
           <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>
         </button>
       </div>
-      <p class="hint"><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline · drop files anywhere</p>
+      <p class="hint"><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline · drop or paste files and images</p>
     </form>
   </section>
 </div>
@@ -130,6 +155,26 @@
         </label>
       </div>
       <p class="note" id="mode-note" role="status"></p>
+    </section>
+
+    <section class="field">
+      <label id="appr-label">Approvals</label>
+      <p class="help">Risky terminal commands (recursive deletes, force-pushes, killing processes…) wait for your OK. Commands that can never be undone stay refused either way.</p>
+      <div class="modes" role="radiogroup" aria-labelledby="appr-label">
+        <label class="mode">
+          <input type="radio" name="approval-mode" value="ask">
+          <span><b>Ask me</b><small>Approve, Approve all or Deny each risky command</small></span>
+        </label>
+        <label class="mode">
+          <input type="radio" name="approval-mode" value="auto">
+          <span><b>Auto</b><small>Amadeus runs them by itself, heartbeats included, without asking</small></span>
+        </label>
+      </div>
+      <div class="row allow-all" id="allow-all" hidden>
+        <span class="help" id="allow-all-text"></span>
+        <button type="button" class="btn ghost small" id="allow-all-stop">Ask again</button>
+      </div>
+      <p class="note" id="appr-note" role="status"></p>
     </section>
 
     <section class="field">
@@ -214,7 +259,7 @@
     </section>
   </div>
 
-  <p class="panel-foot">Server settings apply to the running process and reset when it restarts, except the heartbeat, which is saved. Voice and face are saved in this browser.</p>
+  <p class="panel-foot">Server settings apply to the running process and reset when it restarts, except the heartbeat and approvals, which are saved. Voice and face are saved in this browser.</p>
 </aside>
 
 <aside class="panel" id="history-panel" role="dialog" aria-modal="true" aria-labelledby="history-title" hidden>

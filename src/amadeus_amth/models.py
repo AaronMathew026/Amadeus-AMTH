@@ -68,3 +68,10 @@ class CoreMemoryRequest(BaseModel):
 
 class ApprovalDecision(BaseModel):
     approve: bool
+
+
+class ApprovalModeRequest(BaseModel):
+    # "ask": a card for each risky command; "auto": they run without asking.
+    # Either or both; `stop_allow_all` ends an "Approve all" window early.
+    mode: Literal["ask", "auto"] | None = None
+    stop_allow_all: bool = False

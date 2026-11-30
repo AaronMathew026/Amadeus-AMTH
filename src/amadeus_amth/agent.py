@@ -660,6 +660,13 @@ class Amadeus:
     # the heartbeat's triage).
     async def call_model(self, model, messages, tools=None, preview=None, format=None):
         for attempt in (1, 2):
+            if attempt == 2 and any(m.get("images") for m in messages if isinstance(m, dict)):
+                # A model without vision may refuse the pictures outright; the
+                # retry goes without them (the message still names the files).
+                messages = [
+                    {k: v for k, v in m.items() if k != "images"} if isinstance(m, dict) else m
+                    for m in messages
+                ]
             content, thinking, tool_calls = "", "", []
             try:
                 stream = await self.client.chat(
@@ -721,6 +728,7 @@ class Amadeus:
         commit: bool = True,
         recall: bool = True,
         interactive: bool = False,
+        images: list[str] | None = None,
     ):
         """Answer the user, letting the model use its mode's tools as it goes.
 
@@ -734,6 +742,11 @@ class Amadeus:
         was: heartbeats and routines, and evals. `recall=False` skips the
         long-term memory lookup. `interactive` is True for a live chat, where
         ask_user and approvals can be answered.
+
+        `images` are paths of pictures attached to the message (pasted or
+        dropped into the chat). The model sees them with this exchange only:
+        they are not committed, so they don't ride along with every later
+        request.
 
         `speak=False` skips voice generation — the heartbeat has no listener.
         The voice is generated in the background: the reply is returned as
@@ -770,6 +783,8 @@ class Amadeus:
         # user's own words and neither piles up in the history.
         def context(*extra):
             first = {**turns[0], "content": turns[0]["content"] + recalled + VOICE_REMINDER}
+            if images:
+                first["images"] = list(images)
             return base + [first] + turns[1:] + list(extra)
 
         token = approvals.interactive.set(interactive)

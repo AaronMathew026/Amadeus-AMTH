@@ -351,7 +351,8 @@ def risky_reason(command: str, level: AccessLevel | None = None) -> str | None:
 
 def _require_approval_if_risky(command: str, level: AccessLevel | None = None) -> None:
     reason = risky_reason(command, level)
-    if reason is None or approvals.consume(command):
+    # The user has said not to ask (auto mode, or "Approve all" on a card).
+    if reason is None or approvals.waived() or approvals.consume(command):
         return
     if approvals.interactive.get():
         request_id = approvals.request(command, reason)

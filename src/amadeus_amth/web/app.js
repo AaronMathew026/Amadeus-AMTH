@@ -347,11 +347,23 @@ const attached = []; // File objects waiting to be sent with the next message
 const filesEl = document.getElementById("files");
 const fileInput = document.getElementById("file-input");
 
+// Thumbnails of attached images, released whenever the chips are redrawn.
+let thumbUrls = [];
+
 function renderFiles() {
   filesEl.textContent = "";
+  thumbUrls.forEach((u) => URL.revokeObjectURL(u));
+  thumbUrls = [];
   attached.forEach((f, i) => {
     const chip = document.createElement("div");
     chip.className = "file";
+    if (f.type?.startsWith("image/")) {
+      const img = document.createElement("img");
+      img.alt = "";
+      img.src = URL.createObjectURL(f);
+      thumbUrls.push(img.src);
+      chip.append(img);
+    }
     const name = document.createElement("span");
     name.textContent = f.name;
     const x = document.createElement("button");
@@ -388,6 +400,30 @@ addEventListener("drop", (e) => {
   dragDepth = 0;
   document.body.classList.remove("dragging");
   if (e.dataTransfer?.files.length) addFiles(e.dataTransfer.files);
+});
+
+// Pasting an image (a screenshot, an image copied from a page) attaches it
+// like a dropped file. Clipboard images all arrive as "image.png", so each
+// gets a name of its own; the server prefixes a timestamp too, but two
+// pastes in one message would otherwise show as the same chip.
+const PASTE_TYPES = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
+let pasteCount = 0;
+addEventListener("paste", (e) => {
+  // The quick-link form and the settings fields take their paste as text.
+  if (e.target.closest?.(".panel, .quick-links")) return;
+  const files = [...(e.clipboardData?.files || [])];
+  // Spreadsheets and word processors put a picture of the selection next to
+  // its text; that paste means the text. A copied image or screenshot has no
+  // text/plain at all.
+  if (!files.length || e.clipboardData.getData("text/plain").trim()) return;
+  e.preventDefault();
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
+  addFiles(files.map((f) => {
+    const ext = PASTE_TYPES[f.type];
+    if (!ext || (f.name && f.name !== "image.png")) return f;
+    return new File([f], `pasted-${stamp}-${++pasteCount}.${ext}`, { type: f.type });
+  }));
+  if (!touch) msg.focus();
 });
 
 // Uploads each file, returning the server-side names to send with the message.
@@ -527,34 +563,63 @@ function showOptions(turn, options) {
   turn.append(row);
 }
 
-// A risky command waiting for the user's OK (approvals.py): Approve / Deny,
-// then tell the agent which, as a message.
+// A risky command waiting for the user's OK (approvals.py): Approve, Approve
+// all or Deny, then tell the agent which, as a message. "Approve all" clears
+// every open card and stops the asking for a while (approvals.APPROVAL_TTL);
+// the Auto mode in Settings stops it for good.
 function showApproval(turn, event) {
   const card = document.createElement("div");
   card.className = "approval";
+  card.dataset.id = event.id;
   card.innerHTML = '<p><b>Needs your OK:</b> <span class="why"></span></p><pre></pre>' +
     '<div class="row"><button type="button" class="btn primary">Approve</button>' +
+    '<button type="button" class="btn ghost" title="Approve this and anything else risky for the next 15 minutes">Approve all</button>' +
     '<button type="button" class="btn ghost">Deny</button><span class="note show"></span></div>';
   card.querySelector(".why").textContent = `this command ${event.reason}.`;
   card.querySelector("pre").textContent = event.command;
-  const [approve, deny] = card.querySelectorAll("button");
+  const [approve, all, deny] = card.querySelectorAll("button");
   const status = card.querySelector(".note");
+  const lock = (on) => { approve.disabled = all.disabled = deny.disabled = on; };
   const decide = async (ok) => {
-    approve.disabled = deny.disabled = true;
+    lock(true);
     try {
       const r = await postJson(`/approvals/${event.id}`, { approve: ok });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `server returned ${r.status}`);
-      status.textContent = ok ? "Approved." : "Denied.";
-      card.classList.add(ok ? "approved" : "denied");
+      settle(card, ok ? "Approved." : "Denied.", ok);
       sendText(ok ? `Approved, go ahead and run it: ${event.command}` : `Denied, don't run that: ${event.command}`);
     } catch (err) {
       status.textContent = friendlyError(err);
-      approve.disabled = deny.disabled = false;
+      lock(false);
     }
   };
   approve.onclick = () => decide(true);
   deny.onclick = () => decide(false);
+  all.onclick = async () => {
+    lock(true);
+    try {
+      const r = await api("/approvals/all", { method: "POST" });
+      if (!r.ok) throw new Error(`server returned ${r.status}`);
+      const { approved, until } = await r.json();
+      const ids = new Set(approved.map((a) => a.id));
+      for (const other of log.querySelectorAll(".approval:not(.approved):not(.denied)")) {
+        if (other === card || ids.has(other.dataset.id)) settle(other, "Approved (all).", true);
+      }
+      const commands = approved.length ? approved.map((a) => a.command) : [event.command];
+      const grace = until ? ` You don't need to ask again until ${hhmm(until)}.` : "";
+      sendText(`Approved all, go ahead and run ${commands.length > 1 ? "them" : "it"}:\n${commands.join("\n")}${grace}`);
+      settingsRequest("/settings").catch(() => {});
+    } catch (err) {
+      status.textContent = friendlyError(err);
+      lock(false);
+    }
+  };
   turn.append(card);
+}
+
+function settle(card, text, ok) {
+  card.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+  card.querySelector(".note").textContent = text;
+  card.classList.add(ok ? "approved" : "denied");
 }
 
 // Only the newest few replies can be replayed; the server keeps just that many clips.
@@ -1069,6 +1134,10 @@ const hbRequest = document.getElementById("hb-request");
 const hbRequestText = document.getElementById("hb-request-text");
 const hbNote = document.getElementById("hb-note");
 const tBeat = document.getElementById("t-beat");
+const apprInputs = [...document.querySelectorAll('input[name="approval-mode"]')];
+const apprNote = document.getElementById("appr-note");
+const allowAll = document.getElementById("allow-all");
+const allowAllText = document.getElementById("allow-all-text");
 const hhmm = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 // Last state the server confirmed. Every field compares against this to decide
@@ -1135,6 +1204,18 @@ function applySettings(data) {
   syncPanel();
   syncMode();
   syncHeartbeat();
+  syncApprovals();
+}
+
+// Ask or Auto, and whether an "Approve all" from a card is still running.
+function syncApprovals() {
+  const a = settings.approvals;
+  if (!a) return;
+  for (const input of apprInputs) input.checked = input.value === a.mode;
+  allowAll.hidden = a.mode === "auto" || !a.allow_all_until;
+  if (a.allow_all_until) {
+    allowAllText.textContent = `Approve all is on: nothing is asked until ${hhmm(a.allow_all_until)}.`;
+  }
 }
 
 // Everything about the heartbeat that only the server decides: when the next
@@ -1327,6 +1408,186 @@ for (const input of modeInputs) {
     }
   });
 }
+
+for (const input of apprInputs) {
+  input.addEventListener("change", async () => {
+    apprInputs.forEach((i) => { i.disabled = true; });
+    try {
+      await settingsRequest("/settings/approvals", { mode: input.value });
+      note(apprNote, input.value === "auto"
+        ? `Auto: ${displayName()} runs risky commands without asking.`
+        : `${displayName()} will ask before risky commands.`, "ok");
+    } catch (err) {
+      note(apprNote, String(err), "bad");
+      syncApprovals();
+    } finally {
+      apprInputs.forEach((i) => { i.disabled = false; });
+    }
+  });
+}
+
+document.getElementById("allow-all-stop").onclick = () =>
+  settingsRequest("/settings/approvals", { stop_allow_all: true })
+    .then(() => note(apprNote, "Back to asking.", "ok"))
+    .catch((err) => note(apprNote, String(err), "bad"));
+
+
+/* ---------------- quick links ----------------
+   The user's own shortcuts in the sidebar, saved on the server
+   (quick_links.py) so they are the same in every browser. Every change sends
+   the whole list back. */
+const qlBox = document.getElementById("quick-links");
+const qlList = document.getElementById("ql-list");
+const qlEmpty = document.getElementById("ql-empty");
+const qlEdit = document.getElementById("ql-edit");
+const qlForm = document.getElementById("ql-form");
+const qlLabel = document.getElementById("ql-label");
+const qlUrl = document.getElementById("ql-url");
+const qlNote = document.getElementById("ql-note");
+const qlToggle = document.getElementById("ql-toggle");
+const QL_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" '
+  + 'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/>'
+  + '<path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>';
+let quickLinks = [];
+let qlLoaded = false;
+let qlEditing = null; // index of the link in the form; -1 adds a new one
+
+function renderQuickLinks() {
+  qlList.textContent = "";
+  quickLinks.forEach((link, i) => {
+    const li = document.createElement("li");
+    const a = document.createElement("a");
+    a.href = link.url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.title = link.url;
+    a.innerHTML = `${QL_ICON}<span></span>`;
+    a.querySelector("span").textContent = link.label;
+    const tools = document.createElement("span");
+    tools.className = "ql-tools";
+    for (const [cls, text, label, act, off] of [
+      ["up", "↑", "Move up", () => moveLink(i, -1), i === 0],
+      ["down", "↓", "Move down", () => moveLink(i, 1), i === quickLinks.length - 1],
+      ["edit", "✎", "Edit", () => openLinkForm(i), false],
+      ["del", "×", "Remove", () => removeLink(i), false],
+    ]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = cls;
+      b.textContent = text;
+      b.disabled = off;
+      b.title = `${label} ${link.label}`;
+      b.setAttribute("aria-label", `${label} ${link.label}`);
+      b.onclick = act;
+      tools.append(b);
+    }
+    li.append(a, tools);
+    qlList.append(li);
+  });
+  qlEmpty.hidden = !qlLoaded || quickLinks.length > 0 || !qlForm.hidden;
+}
+
+async function loadQuickLinks() {
+  try {
+    const r = await api("/quick-links");
+    if (!r.ok) throw new Error(`server returned ${r.status}`);
+    quickLinks = (await r.json()).links;
+    qlLoaded = true;
+    renderQuickLinks();
+  } catch {
+    // Offline for now; the next load tries again.
+  }
+}
+
+async function saveQuickLinks(next) {
+  const r = await api("/quick-links", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ links: next }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const detail = Array.isArray(data.detail)
+      ? data.detail.map((d) => String(d.msg).replace(/^Value error, /, "")).join("; ")
+      : data.detail;
+    throw new Error(detail || `server returned ${r.status}`);
+  }
+  quickLinks = data.links;
+  renderQuickLinks();
+}
+
+function openLinkForm(i) {
+  qlEditing = i;
+  const link = quickLinks[i];
+  qlLabel.value = link?.label || "";
+  qlUrl.value = link?.url || "";
+  qlNote.textContent = "";
+  qlNote.className = "note";
+  qlForm.hidden = false;
+  renderQuickLinks();
+  qlLabel.focus();
+}
+
+function closeLinkForm() {
+  qlEditing = null;
+  qlForm.hidden = true;
+  renderQuickLinks();
+}
+
+async function moveLink(i, by) {
+  const next = [...quickLinks];
+  [next[i], next[i + by]] = [next[i + by], next[i]];
+  try { await saveQuickLinks(next); } catch (err) { alert(friendlyError(err)); }
+}
+
+async function removeLink(i) {
+  if (!confirm(`Remove “${quickLinks[i].label}” from your quick links?`)) return;
+  try { await saveQuickLinks(quickLinks.filter((_, j) => j !== i)); } catch (err) { alert(friendlyError(err)); }
+}
+
+document.getElementById("ql-add").onclick = () => openLinkForm(-1);
+document.getElementById("ql-cancel").onclick = closeLinkForm;
+qlEdit.onclick = () => {
+  const on = qlBox.classList.toggle("editing");
+  qlEdit.setAttribute("aria-pressed", String(on));
+  qlEdit.textContent = on ? "Done" : "Edit";
+  if (!on) closeLinkForm();
+};
+qlForm.onsubmit = async (e) => {
+  e.preventDefault();
+  const link = { label: qlLabel.value.trim(), url: qlUrl.value.trim() };
+  if (!link.label || !link.url) return;
+  const next = [...quickLinks];
+  if (qlEditing >= 0 && qlEditing < next.length) next[qlEditing] = link;
+  else next.push(link);
+  const save = document.getElementById("ql-save");
+  save.disabled = true;
+  try {
+    await saveQuickLinks(next);
+    closeLinkForm();
+  } catch (err) {
+    note(qlNote, friendlyError(err), "bad");
+  } finally {
+    save.disabled = false;
+  }
+};
+qlForm.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); closeLinkForm(); } });
+
+// On a phone the section is a dropdown under the top strip.
+function setLinksOpen(open) {
+  document.body.classList.toggle("links-open", open);
+  qlToggle.setAttribute("aria-expanded", String(open));
+}
+qlToggle.onclick = (e) => {
+  e.stopPropagation();
+  setLinksOpen(!document.body.classList.contains("links-open"));
+};
+document.addEventListener("click", (e) => {
+  // composedPath, not contains(): a click that re-renders the list has
+  // already detached its target by now.
+  if (document.body.classList.contains("links-open") && !e.composedPath().includes(qlBox)) setLinksOpen(false);
+});
+loadQuickLinks();
 
 
 /* ---------------- self destruct ----------------

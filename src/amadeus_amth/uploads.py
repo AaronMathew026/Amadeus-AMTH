@@ -97,15 +97,38 @@ async def upload(request: Request, filename: str):
     return {"name": saved, "size": len(data)}
 
 
+# Images the model is shown as well as told about (Ollama's `images`): the
+# formats it decodes.
+VISION_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+MAX_IMAGES = 4
+
+
+def _saved(name: str) -> Path | None:
+    path = (UPLOAD_DIR / name).resolve()
+    # Names come back from the client, so confine them to the upload dir.
+    if not path.is_relative_to(UPLOAD_DIR.resolve()) or not path.is_file():
+        return None
+    return path
+
+
+def images(files: list[str]) -> list[str]:
+    """Paths of the attached images the model can look at itself."""
+    paths = [p for p in map(_saved, files) if p and p.suffix.lower() in VISION_EXTENSIONS]
+    return [str(p) for p in paths[:MAX_IMAGES]]
+
+
 def attach(message: str, files: list[str]) -> str:
     """Return `message` with the uploaded `files` described underneath it."""
     parts = []
+    shown = set(images(files))
     for name in files:
-        path = (UPLOAD_DIR / name).resolve()
-        # Names come back from the client, so confine them to the upload dir.
-        if not path.is_relative_to(UPLOAD_DIR.resolve()) or not path.is_file():
+        path = _saved(name)
+        if path is None:
             continue
         rel = f"uploads/{path.name}"
+        if str(path) in shown:
+            parts.append(f"[Attached image: {rel} — it's included with this message, so you can see it.]")
+            continue
         text = _extract_text(path)
         if text is None:
             parts.append(f"[Attached file: {rel} — not inlined; open it from the workspace if needed.]")

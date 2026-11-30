@@ -16,7 +16,10 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import approvals, emotion, feedback, followups, gen_voice, outreach, skills, uploads
+from . import (
+    approvals, emotion, feedback, followups, gen_voice, outreach, quick_links, skills,
+    uploads,
+)
 from .agent import (
     MAX_ITERATIONS_LIMIT,
     MIN_ITERATIONS,
@@ -37,6 +40,7 @@ from .heartbeat import ROUTINES
 from .memory import core_memory
 from .models import (
     ApprovalDecision,
+    ApprovalModeRequest,
     ChatModeRequest,
     ChatRequest,
     CoreMemoryRequest,
@@ -113,6 +117,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 app.include_router(uploads.router)
 app.include_router(emotion.router)
+app.include_router(quick_links.router)
 
 if ALLOWED_ORIGINS:
     app.add_middleware(
@@ -214,6 +219,7 @@ async def run_chat(request: ChatRequest, on_event=None) -> dict:
         append_log("User", request.message + attached)
     # Extracting an attachment's text (a PDF especially) is blocking work.
     message = await asyncio.to_thread(uploads.attach, request.message, request.files)
+    images = uploads.images(request.files)
 
     extras = {}
 
@@ -230,7 +236,7 @@ async def run_chat(request: ChatRequest, on_event=None) -> dict:
     try:
         reply = await agent.chat(
             message, speak=request.speak, on_event=relay,
-            commit=not request.ephemeral, interactive=True,
+            commit=not request.ephemeral, interactive=True, images=images,
         )
     except asyncio.CancelledError:
         if log:
@@ -369,6 +375,15 @@ async def event_stream():
 
 # ---- answers to things the agent asked ----
 
+@app.post("/approvals/all")
+def approve_all():
+    """"Approve all" on a card: every open request, plus anything else risky
+    for the next APPROVAL_TTL, without another card."""
+    approved = approvals.approve_all()
+    outreach.broadcast({"type": "settings"})
+    return {"approved": approved, "until": approvals.allow_all_until()}
+
+
 @app.post("/approvals/{request_id}")
 def decide_approval(request_id: str, decision: ApprovalDecision):
     """Approve or deny a risky command (approvals.py). The UI then tells the
@@ -464,6 +479,7 @@ def settings_payload() -> dict:
             for name, mode in agent.modes.items()
         },
         "heartbeat": agent.heartbeat.snapshot(),
+        "approvals": {"mode": approvals.mode(), "allow_all_until": approvals.allow_all_until()},
     }
 
 
@@ -496,6 +512,15 @@ def reset_housekeeping_prompt():
 @app.post("/settings/chat-mode")
 def set_chat_mode(request: ChatModeRequest):
     app.state.agent.change_chat_mode(request.mode)
+    return settings_payload()
+
+
+@app.post("/settings/approvals")
+def set_approvals(request: ApprovalModeRequest):
+    if request.mode is not None:
+        approvals.set_mode(request.mode)
+    if request.stop_allow_all:
+        approvals.stop_allow_all()
     return settings_payload()
 
 
