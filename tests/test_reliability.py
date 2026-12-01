@@ -25,6 +25,9 @@ from amadeus_amth.tools.terminal_linux import AccessLevel, TerminalError, check_
     '```\n{"act": true, "reason": "x"}\n```',
     '<think>hmm {not json}</think>\n```json\n{"act": true, "reason": "x"}\n```',
     'Here you go: {"act": true, "reason": "x"} — done.',
+    '{"act": true, "reason": "x"',           # cut off before the closing brace
+    '{"act": true, "reason": "x',            # ...or inside the last string
+    '```json\n{"act": true, "reason": "x"',  # ...inside an unclosed fence
 ])
 def test_parse_json_reads_what_models_actually_send(text):
     assert parse_json(text) == {"act": True, "reason": "x"}

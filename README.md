@@ -51,6 +51,8 @@ src/amadeus_amth/
   tools/message_tool.py   send_message — message the user first
   tools/followup_tool.py  add_followup / resolve_followup
   tools/ask_tool.py       ask_user — a question with buttons
+  tools/show_tool.py      show_files — open files or links in the viewer
+  viewer.py               what the viewer may serve, and the /show routes
   tools/heartbeat_tool.py set_heartbeat / wake_me_in — the agent paces itself
   tools/web_tool.py       web_search (SearXNG) and web_fetch
   tools/calendar_tool.py  calendar_events — read-only, via the gog CLI
@@ -320,6 +322,10 @@ restart. The heartbeat and routines always run as the full agent.
   Approve / Deny card does. Either way your answer goes back as a message.
 * **▲ / ▼** on every reply (a thumbs down asks what was off), **↻** on the
   last one to answer it again.
+* **Viewer**: when the agent shows you something (`show_files`), it opens in a
+  popup with a tab per file: images and GIFs, video, audio, PDF, Markdown and
+  LaTeX (maths by KaTeX), CSV as a table, text and code. A card under the
+  reply reopens it, after a reload too. See [Viewer](#viewer).
 * **History** (sidebar): every day's conversation, read-only, and a search
   across all of them.
 * Errors are explained in plain words, and a lost session sends you to sign in.
@@ -334,6 +340,26 @@ connections, extra fields on a `/chat` response (`on_reply`), and a script
 the web UI runs after `app.js` (`web_script`, served as `/extensions.js`;
 the `extensionHooks` lists at the top of `app.js` are its hook points). A
 broken extension is logged and skipped. See `extensions.py` for the details.
+
+## Viewer
+
+Ask to see something ("show me my week 7 DB notes") and the agent finds it
+with its file tools, then calls `show_files` with the paths: workspace files,
+whole folders (notes first, then images, video, audio), or http(s) links to
+images, video or PDFs. The web client opens a popup with one tab per item;
+the arrow keys switch tabs and Esc closes it. A shown Markdown or LaTeX file
+can embed images by relative path.
+
+LaTeX is rendered in the browser: KaTeX for the maths, and sections, lists,
+emphasis, tables and figures turned into the same Markdown the chat uses.
+Custom macros and page layout are dropped; the Source button shows the
+`.tex` as written. PDFs use the browser's own viewer, so on phones that
+can't show one inline the tab offers "Open in a new tab" instead.
+
+The browser never names a file on disk: `GET /show/<id>/<n>` serves only
+what the agent showed (saved in `workspace/state/shown.json`, the last 300),
+from the workspace or a folder listed in `AMADEUS_SHOW_ROOTS`. Video and
+audio are served with range requests, so they seek.
 
 ## Dashboard
 
@@ -437,6 +463,7 @@ All optional except `BASE_MODEL`:
 | `RESEARCH_MODEL` | Research mode's model (default `BASE_MODEL`) |
 | `DEEPTHINK_MODEL` | DeepThink's model (default `BASE_MODEL`) |
 | `SYSTEM_PROMPT` | the agent's base system prompt |
+| `AMADEUS_SHOW_ROOTS` | extra folders the viewer may show files from, besides the workspace (comma-separated) |
 | `AMADEUS_EXTENSIONS` | machine-local add-ons to load: Python files, folders of them, or package folders (see below) |
 | `HOUSEKEEPING_PROMPT` | what each heartbeat beat sends the agent |
 | `HEARTBEAT_MINUTES` | the starting heartbeat interval (default 60) |
