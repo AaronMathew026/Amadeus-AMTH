@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 from amadeus_amth import gen_voice
 
-from . import approvals, chat_log, deepthink, followups, skills
+from . import approvals, chat_log, deepthink, extensions, followups, skills
 from .clock import local_now, stamp
 from .heartbeat import Heartbeat
 from .memory import core_memory
@@ -22,6 +22,7 @@ from .tools import (
     calendar_tool,
     followup_tool,
     heartbeat_tool,
+    lights_tool,
     memory_tool,
     message_tool,
     terminal_linux,
@@ -444,7 +445,8 @@ class Amadeus:
                 schemas=(
                     SCHEMAS + memory_tool.SCHEMAS + terminal_linux.SCHEMAS
                     + message_tool.SCHEMAS + followup_tool.SCHEMAS + heartbeat_tool.SCHEMAS
-                    + web_tool.SCHEMAS + calendar_tool.SCHEMAS + ask_tool.SCHEMAS
+                    + web_tool.SCHEMAS + calendar_tool.SCHEMAS + lights_tool.SCHEMAS + ask_tool.SCHEMAS
+                    + extensions.schemas()
                 ),
                 functions={
                     **FUNCTIONS,
@@ -455,7 +457,10 @@ class Amadeus:
                     **heartbeat_tool.build_functions(self.heartbeat),
                     **web_tool.FUNCTIONS,
                     **calendar_tool.FUNCTIONS,
+                    **lights_tool.FUNCTIONS,
                     **ask_tool.FUNCTIONS,
+                    # Local add-ons from AMADEUS_EXTENSIONS (extensions.py).
+                    **extensions.functions(self),
                 },
             ),
             # A structured, multi-source run that ends in a cited report:
@@ -488,6 +493,7 @@ class Amadeus:
             ),
         }
         self.chat_mode = DEFAULT_CHAT_MODE
+        extensions.setup(self)
         self._seed_from_log()
 
     def _seed_from_log(self):
@@ -530,7 +536,8 @@ class Amadeus:
             parts += [PERSONA_HEADER, *persona, PERSONA_FOOTER]
         parts += [core_memory.prompt_section(), followups.prompt_section(),
                   CONVERSATION_STYLE, PROACTIVE_GUIDE, TOOLS_GUIDE, FORMAT_GUIDE,
-                  skills.prompt_section(), terminal_linux.describe_access()]
+                  skills.prompt_section(), terminal_linux.describe_access(),
+                  *extensions.prompt_sections()]
         if missing:
             parts.append(ONBOARDING_MESSAGE.format(missing=", ".join(missing)))
         parts.append(PERSONA_ANCHOR)
@@ -558,10 +565,13 @@ class Amadeus:
 
     def refresh_system_prompt(self):
         """Re-read the persona files (and core memory, follow-ups and the
-        skills index) before a run. chat() calls this first, so every chat,
-        beat and routine starts from the files as they are on disk now."""
-        self.system_prompt = self.build_system_prompt()
-        self.str_mem.memory[0] = {"role": "system", "content": self.system_prompt}
+        skills index). chat() does the same off the event loop, so every
+        chat, beat and routine starts from the files as they are on disk now."""
+        self._set_system_prompt(self.build_system_prompt())
+
+    def _set_system_prompt(self, prompt: str):
+        self.system_prompt = prompt
+        self.str_mem.memory[0] = {"role": "system", "content": prompt}
 
     def change_iterations(self, new_iterations: int) -> int:
         """Change the maximum number of iterations for the chat loop."""
@@ -668,6 +678,11 @@ class Amadeus:
                     for m in messages
                 ]
             content, thinking, tool_calls = "", "", []
+            if preview is not None and not preview.shown:
+                # A thinking model reasons for seconds before its first
+                # visible word or tool call, and with nothing on screen but
+                # the typing dots that read as the agent stalling. Say so.
+                preview.status("thinking")
             try:
                 stream = await self.client.chat(
                     model=model, messages=messages, tools=tools, format=format, stream=True
@@ -758,25 +773,37 @@ class Amadeus:
         # finished. The heartbeat and a user /chat share one agent and
         # one STR_Memory; a finished exchange, committed in one piece, can
         # never interleave with another's in-flight turns.
-        self.refresh_system_prompt()
         base = self.str_mem.get_memory()
-        if mode.note:
-            # This chat's copy only; shared memory keeps the plain prompt.
-            base[0] = {"role": "system", "content": f"{self.system_prompt}\n\n{mode.note}"}
         turns = [{"role": "user", "content": f"[{stamp()}] {user_message}"}]
 
+        # Two blocking jobs stand between the message and the first model
+        # call: re-reading the prompt's files (persona, core memory,
+        # follow-ups, skills, and extension hooks, which may touch the
+        # network) and the long-term memory lookup (an Ollama embedding plus
+        # a Chroma query). Both run in worker threads, side by side, so the
+        # event loop keeps streaming other replies and the wait is the
+        # longer of the two rather than their sum.
+        #
         # Recalled memories ride along with this exchange's requests but are
         # not committed: saved into the conversation, the same facts piled up
         # in context message after message.
-        recalled = ""
+        prompt_job = asyncio.to_thread(self.build_system_prompt)
         if recall:
-            # Sync Ollama + Chroma calls: off the event loop so /health and
-            # other requests are not frozen while the embedding runs.
-            memories = await asyncio.to_thread(
+            recall_job = asyncio.to_thread(
                 self.lt_mem.retrieve_memory, recall_query(base, user_message), AUTO_RECALL
             )
-            if memories:
-                recalled = f"\n\n[Context from your long-term memory, not from the user:\n{format_memories(memories)}]"
+            system_prompt, memories = await asyncio.gather(prompt_job, recall_job)
+        else:
+            system_prompt, memories = await prompt_job, None
+        self._set_system_prompt(system_prompt)
+        # This chat's copy only; shared memory keeps the plain prompt.
+        base[0] = {
+            "role": "system",
+            "content": f"{system_prompt}\n\n{mode.note}" if mode.note else system_prompt,
+        }
+        recalled = ""
+        if memories:
+            recalled = f"\n\n[Context from your long-term memory, not from the user:\n{format_memories(memories)}]"
 
         # What the model sees: the user turn carries the recalled memories and
         # VOICE_REMINDER, on a copy, so what _finish() commits stays the
@@ -833,21 +860,28 @@ class Amadeus:
             # other calls in the same turn still run first.
             asked = next((c for c in calls if c.function.name == "ask_user"), None) if interactive else None
 
-            def run(call):
+            async def run(n, call):
                 if call is asked:
-                    return asyncio.sleep(0, ask_tool.ANSWER_WAITING)
-                return asyncio.to_thread(self.run_tool, call.function.name, call.function.arguments, mode.functions)
+                    content = ask_tool.ANSWER_WAITING
+                else:
+                    content = await asyncio.to_thread(
+                        self.run_tool, call.function.name, call.function.arguments, mode.functions
+                    )
+                # Reported the moment this call finishes, not once the whole
+                # turn has: a quick read_file's card (or an approval card)
+                # doesn't wait behind a slow web_fetch it was batched with.
+                preview.tool_result(first_id + n, call.function.name, content)
+                self._announce_approval(content, preview, interactive)
+                return content
 
             # Tools block on shells, pty waits and file IO — run them in worker
             # threads so /chat and /health keep answering while a long command
             # runs, and run a turn's calls together instead of one by one.
             # gather returns results in call order, so the tool turns still
             # line up with the calls that asked for them.
-            results = await asyncio.gather(*(run(c) for c in calls))
-            for n, (call, content) in enumerate(zip(calls, results)):
+            results = await asyncio.gather(*(run(n, c) for n, c in enumerate(calls)))
+            for call, content in zip(calls, results):
                 turns.append({"role": "tool", "tool_name": call.function.name, "content": content})
-                preview.tool_result(first_id + n, call.function.name, content)
-                self._announce_approval(content, preview, interactive)
 
             if asked is not None:
                 arguments = asked.function.arguments or {}

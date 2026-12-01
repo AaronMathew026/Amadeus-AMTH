@@ -1185,6 +1185,31 @@ function applyName(name) {
   for (const b of document.querySelectorAll(".turn.bot:not(.error) .tag b")) b.textContent = botName;
 }
 
+// Sidebar links from local extensions (settings.links, see extensions.py):
+// other services on this machine, each opened in a new tab. Placed just
+// before Dashboard, so they collapse to icons with the other tool buttons
+// on a phone.
+const LINK_ICON = '<path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v6H4V6h6"/>';
+function applyLinks(links = []) {
+  const side = document.querySelector("aside.side");
+  const before = side.querySelector('a.tool-btn[href="dashboard.html"]');
+  for (const old of side.querySelectorAll("a.tool-btn.ext-link")) old.remove();
+  for (const link of links || []) {
+    if (!/^https?:\/\//.test(link.url || "") || !link.label) continue;
+    const a = document.createElement("a");
+    a.className = "tool-btn ext-link";
+    a.href = link.url;
+    a.target = "_blank";
+    a.rel = "noopener";
+    a.title = `Open ${link.label} in a new tab`;
+    a.setAttribute("aria-label", `Open ${link.label}`);
+    a.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" '
+      + `stroke-linecap="round" stroke-linejoin="round">${link.icon || LINK_ICON}</svg><span></span>`;
+    a.querySelector("span").textContent = link.label;
+    side.insertBefore(a, before);
+  }
+}
+
 // Fields the user is midway through editing keep their text; everything else
 // takes the server's value.
 function applySettings(data) {
@@ -1193,6 +1218,7 @@ function applySettings(data) {
   const hbDirty = settings && hbValue() !== settings.heartbeat.interval_minutes;
   settings = data;
   applyName(data.persona?.name);
+  applyLinks(data.links);
 
   iterNum.min = iterRange.min = data.min_iterations;
   iterNum.max = iterRange.max = data.max_iterations_limit;

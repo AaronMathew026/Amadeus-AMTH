@@ -21,6 +21,10 @@ import ollama
 
 
 EMBEDDING_MODEL = "bge-m3"
+# How long Ollama keeps bge-m3 loaded after a call (see embed()). Anything
+# Ollama accepts: -1 forever, "30m", 0 to unload at once.
+_keep_alive = (os.getenv("EMBED_KEEP_ALIVE") or "-1").strip()
+EMBED_KEEP_ALIVE = int(_keep_alive) if _keep_alive.lstrip("-").isdigit() else _keep_alive
 
 # bge-m3 vectors come back from Ollama unit-length, and the collection uses
 # Chroma's default squared-L2 distance, so similarity = 1 - distance / 2 is
@@ -76,15 +80,24 @@ class LongTermMemory:
         if self._embed_fn is not None:
             return self._embed_fn(text)
         try:
-            # keep_alive stops Ollama unloading bge-m3 after the default 5
-            # minutes, which made the first message after a pause pay a model load.
+            # Every message is embedded for the memory lookup before the model
+            # is called, so a bge-m3 that Ollama has unloaded holds the reply
+            # up by its load time (~1.3 s from a warm disk cache, longer cold).
+            # The old 1h keep_alive still meant the first message after an
+            # hour away paid it; -1 keeps the model resident (~1.2 GB RAM).
             embed_response = self.client.embed(
-                model=EMBEDDING_MODEL, input=[text], keep_alive="1h"
+                model=EMBEDDING_MODEL, input=[text], keep_alive=EMBED_KEEP_ALIVE
             )
             return embed_response.embeddings[0]
         except Exception as e:
             print(f"Error during embedding: {e}")
             return None
+
+    def warm(self):
+        """Load the embedding model now (at startup), so the first message
+        after a restart doesn't wait for it."""
+        if self._embed_fn is None and self.embed("warm-up") is not None:
+            print(f"[memory] {EMBEDDING_MODEL} loaded.")
 
     def count(self) -> int:
         return self.collection.count()

@@ -3,6 +3,7 @@ model is sent, ask_user, approvals, the empty-reply fallback, and heartbeats
 that leave the conversation alone."""
 
 import asyncio
+import threading
 from types import SimpleNamespace
 
 import ollama
@@ -231,3 +232,53 @@ def test_unreachable_model_leaves_followups_due(make_agent, monkeypatch):
     asyncio.run(bot.heartbeat.beat(bot))
     assert followups.due_now()  # still waiting
     assert not bot.heartbeat._followups_ready()  # but backing off
+
+
+def test_thinking_is_announced_before_the_reply(make_agent):
+    bot = make_agent([tool_call("list_files")], "Here they are.")
+    events = []
+    asyncio.run(bot.chat("what's in my workspace?", speak=False, on_event=events.append))
+    kinds = [e["type"] for e in events]
+    # Once before the tool round, once before the reply, ahead of any text.
+    assert [e for e in events if e["type"] == "status"] == [{"type": "status", "text": "thinking"}] * 2
+    assert kinds.index("status") < kinds.index("tools")
+    assert kinds.index("status", kinds.index("tool_result")) < kinds.index("delta")
+
+
+def test_each_tool_result_arrives_when_its_call_finishes(make_agent):
+    bot = make_agent([tool_call("slow_tool"), tool_call("fast_tool")], "Both done.")
+    release = threading.Event()
+    events = []
+
+    def slow_tool():
+        release.wait(5)
+        return "slow result"
+
+    def fast_tool():
+        return "fast result"
+
+    functions = {**bot.modes["full"].functions, "slow_tool": slow_tool, "fast_tool": fast_tool}
+    bot.modes["full"] = agent_module.ChatMode(
+        label="Full agent", model="test-model", schemas=[], functions=functions,
+    )
+
+    def on_event(event):
+        events.append(event)
+        if event["type"] == "tool_result" and event["name"] == "fast_tool":
+            release.set()  # the slow call only finishes once the fast one is reported
+
+    reply = asyncio.run(bot.chat("go", speak=False, on_event=on_event))
+    assert reply == "Both done."
+    results = [e["name"] for e in events if e["type"] == "tool_result"]
+    assert results == ["fast_tool", "slow_tool"]
+    # The model still gets the results in call order.
+    assert [m["content"] for m in bot.client.sent[1] if m["role"] == "tool"] == ["slow result", "fast result"]
+
+
+def test_the_system_prompt_is_reread_for_every_chat(make_agent, workspace):
+    bot = make_agent("one", "two")
+    asyncio.run(bot.chat("hi", speak=False))
+    (workspace / "CORE_MEMORY.md").write_text("Exam on Friday.", encoding="utf-8")
+    asyncio.run(bot.chat("and now?", speak=False))
+    assert "Exam on Friday." in bot.client.sent[1][0]["content"]
+    assert "Exam on Friday." in bot.str_mem.memory[0]["content"]

@@ -74,3 +74,15 @@ backups/
 
 # ChromaDB runtime blobs (semantic memory, machine-local)
 src/amadeus_amth/memory/semantic_memory/
+
+# Local n8n integration (AMADEUS node, credentials, workflows): machine-local, never pushed
+n8n/
+
+# shared/ holds personal data + reports - keep it out of the public repo
+shared/
+
+# Personal course tracker (points at machine-local services): never pushed
+src/amadeus_amth/web/tracker.html
+
+# Scratch files (screenshots, OCR crops)
+tmp/

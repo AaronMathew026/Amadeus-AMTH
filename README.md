@@ -385,6 +385,37 @@ Install and authenticate gog on the server and set `GOG_ACCOUNT` (and
 gog on `PATH` or in `~/.local/bin`, or wherever `GOG_BIN` points. Without it,
 the tool reports that the calendar is unavailable and the routines carry on.
 
+## Lights
+
+`lights_list`, `lights_set` and `lights_effect` control Tuya / Smart Life
+lights (Calex and other Tuya-based brands) through the Tuya Cloud API, via
+[tinytuya](https://github.com/jasonacox/tinytuya). The model works in names,
+percentages and colour names; each light's own value ranges come from its
+function list. A name matches every light containing it ("bedroom"),
+`bulb`/`strip` pick lights by kind, and `all` means every light.
+
+`lights_set` does on/off, brightness, colour, white temperature, preset moods
+(night, cosy, relax, reading, focus, bright, movie, sunset, romantic) and an
+off-timer kept on the light itself. `lights_effect` fades or jumps through
+colours on lights that take custom scenes (`scene_data_v2`, e.g. the Calex
+A60 bulb); a light without them, like the Calex RGBIC strip, can only resume
+the effect last picked in its app. `lights_animation` keeps a library of the
+app's animations in `workspace/state/light_animations.json`: pick one in the
+Calex app, ask the agent to save it under a name, and it can play it again
+later by name. The strip's RGBIC animations live in a data point the standard
+instruction set hides (`dreamlight_scene_mode`), so they're read and written
+through Tuya's thing-model shadow API. The IoT Core service is a free trial on
+platform.tuya.com: when it lapses, the tools report "IoT Core service
+subscription has expired" until it is extended.
+
+Setup: create a cloud project at [platform.tuya.com](https://platform.tuya.com)
+(Smart Home, your data centre), link your Smart Life/Calex app account under
+Devices → Link App Account, and put the project's Access ID and Secret in
+`.env` as `TUYA_API_KEY` and `TUYA_API_SECRET`, with `TUYA_REGION` (`eu`,
+`eu-w`, `us`, `us-e`, `in`, `sg` or `cn`). Check it with
+`uv run python -c "from amadeus_amth.agent import load_dotenv; from amadeus_amth.tools.lights_tool import lights_list; print(lights_list())"`.
+Without credentials the tools say the lights aren't set up.
+
 ## Configuration
 
 All optional except `BASE_MODEL`:
@@ -415,6 +446,7 @@ All optional except `BASE_MODEL`:
 | `TOPIC_URL` | the ntfy topic URL for phone pushes |
 | `SEARXNG_URL` | the SearXNG instance web_search uses |
 | `GOG_BIN`, `GOG_ACCOUNT` | the gog CLI for the calendar |
+| `TUYA_API_KEY`, `TUYA_API_SECRET`, `TUYA_REGION` | the Tuya cloud project for the lights (region default `eu`) |
 | `AMADEUS_WORKSPACE` | relocates the directory the file tools are allowed to touch |
 | `AMADEUS_TERMINAL_ACCESS` | terminal access level — see below |
 | `MAX_ITERATIONS` | default tool rounds per message (default 20) |

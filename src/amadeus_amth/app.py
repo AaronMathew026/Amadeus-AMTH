@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (
-    approvals, emotion, feedback, followups, gen_voice, outreach, quick_links, skills,
+    approvals, emotion, extensions, feedback, followups, gen_voice, outreach, quick_links, skills,
     uploads,
 )
 from .agent import (
@@ -106,18 +106,25 @@ async def lifespan(app: FastAPI):
     # The heartbeat loop: beats, follow-ups, routines and sleep-time
     # consolidation (heartbeat.py).
     task = asyncio.create_task(app.state.agent.heartbeat.run(app.state.agent))
+    # In the background: the server takes requests while it loads.
+    warm = asyncio.create_task(asyncio.to_thread(app.state.agent.lt_mem.warm))
     yield  # Signal that the application has started
 
     #### Shutdown Tasks ###
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await task
+    with contextlib.suppress(Exception):
+        await warm
 
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(uploads.router)
 app.include_router(emotion.router)
 app.include_router(quick_links.router)
+# Local add-ons (extensions.py) may bring their own routes.
+for _router in extensions.routers():
+    app.include_router(_router)
 
 if ALLOWED_ORIGINS:
     app.add_middleware(
@@ -277,7 +284,8 @@ async def chat_stream(request: ChatRequest, http_request: Request):
     {"type": "tool_result", "id", "name", "ok", "result"}   one call finished
     {"type": "approval", "id", "command", "reason"}   a command waits for an OK
     {"type": "options", "options"}  the reply asks the user to pick one
-    {"type": "status", "text"}      what a pipeline mode (DeepThink) is doing
+    {"type": "status", "text"}      what the agent is doing while no reply text
+                                    exists yet ("thinking", a DeepThink stage)
     {"type": "done", "response", "audio", "options"}   the finished reply
     {"type": "stopped"}             the user stopped it
     {"type": "error", "message"}    the exchange failed
@@ -480,6 +488,8 @@ def settings_payload() -> dict:
         },
         "heartbeat": agent.heartbeat.snapshot(),
         "approvals": {"mode": approvals.mode(), "allow_all_until": approvals.allow_all_until()},
+        # Sidebar links from local extensions (extensions.py).
+        "links": extensions.links(),
     }
 
 
@@ -643,8 +653,10 @@ def dashboard_data():
             "web search (SearXNG)": bool(web_tool.SEARXNG_URL),
             "calendar (gog)": Path(calendar_tool.GOG).is_file(),
             "phone push (ntfy)": bool(os.getenv("TOPIC_URL")),
+            "lights (Tuya)": bool(os.getenv("TUYA_API_KEY") and os.getenv("TUYA_API_SECRET")),
             "access token": bool(TOKEN),
             "web clients listening": outreach.listening(),
+            **extensions.connections(),
         },
     }
 
