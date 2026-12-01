@@ -14,6 +14,28 @@ import re
 _FENCE = re.compile(r"^```[a-zA-Z]*\s*\n?(.*?)\n?\s*```$", re.DOTALL)
 
 
+def _closed(text: str) -> str:
+    """A cut-off object closed again. glm on Ollama's cloud now and then stops
+    one character short: '{"act": true, "reason": "deadline tonight"' — the
+    triage verdict was read as unreadable and its answer lost."""
+    closers, in_string, escaped = [], False, False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            closers.append("}" if ch == "{" else "]")
+        elif ch in "}]" and closers:
+            closers.pop()
+    return text + ('"' if in_string else "") + "".join(reversed(closers))
+
+
 def parse_json(text) -> dict | None:
     """The JSON object in a model's reply, or None if there isn't one."""
     if not isinstance(text, str):
@@ -25,12 +47,21 @@ def parse_json(text) -> dict | None:
     try:
         value = json.loads(text)
     except json.JSONDecodeError:
-        # Prose around the object ("Here you go: {...}"): take the outermost braces.
         start, end = text.find("{"), text.rfind("}")
-        if start < 0 or end <= start:
+        if start < 0:
             return None
-        try:
-            value = json.loads(text[start:end + 1])
-        except json.JSONDecodeError:
+        candidates = []
+        if end > start:
+            # Prose around the object ("Here you go: {...}"): the outermost braces.
+            candidates.append(text[start:end + 1])
+        # An object cut off before its closing brace.
+        candidates.append(_closed(text[start:]))
+        for candidate in candidates:
+            try:
+                value = json.loads(candidate)
+                break
+            except json.JSONDecodeError:
+                continue
+        else:
             return None
     return value if isinstance(value, dict) else None
