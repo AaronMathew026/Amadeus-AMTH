@@ -788,6 +788,7 @@ async function streamReply(response, bubble) {
       }
       else if (event.type === "tool_result") fillToolResult(event, cards);
       else if (event.type === "approval") showApproval(turn, event);
+      else if (event.type === "show") Viewer.fromEvent(turn, event);
       if (draft) activity = "";
       frame ||= requestAnimationFrame(paint);
     }
@@ -818,7 +819,10 @@ async function loadHistory() {
     const turns = (await r.json()).turns;
     for (const t of turns) {
       if (t.interim) addInterim(t.text, t.time);
-      else addTurn(t.role, t.text, t.time, t.proactive);
+      else {
+        const bubble = addTurn(t.role, t.text, t.time, t.proactive);
+        if (t.shown) Viewer.attach(bubble.closest(".turn"), t.shown);
+      }
     }
     // A question still waiting for its answer gets its buttons back.
     const last = turns[turns.length - 1];
@@ -855,6 +859,8 @@ function openEvents() {
   events.onmessage = (e) => {
     const event = JSON.parse(e.data);
     if (event.type === "message") showProactive(event.text, event.time);
+    // Something a heartbeat put on screen (show_files outside a chat).
+    else if (event.type === "show") Viewer.open(event);
     // The agent re-paced its heartbeat, or a beat finished: refresh the readouts.
     else settingsRequest("/settings").catch(() => {});
   };
@@ -1066,7 +1072,12 @@ async function viewDay(day, highlight = "") {
   banner.innerHTML = '<span></span><button type="button" class="btn ghost">Back to today</button>';
   banner.querySelector("span").textContent = `${dayLabel(day)} · read-only`;
   banner.querySelector("button").onclick = showToday;
-  const nodes = turns.map((t) => (t.interim ? buildInterim(t.text, t.time) : buildTurn(t.role, t.text, t.time, t.proactive)));
+  const nodes = turns.map((t) => {
+    if (t.interim) return buildInterim(t.text, t.time);
+    const turn = buildTurn(t.role, t.text, t.time, t.proactive);
+    if (t.shown) Viewer.attach(turn, t.shown);
+    return turn;
+  });
   log.replaceChildren(banner, ...nodes);
   log.scrollTo({ top: 0 });
   if (highlight) {

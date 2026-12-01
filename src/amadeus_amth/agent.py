@@ -9,7 +9,7 @@ import ollama
 from dotenv import load_dotenv
 
 
-from . import approvals, chat_log, deepthink, extensions, followups, skills
+from . import approvals, chat_log, deepthink, extensions, followups, outreach, skills, viewer
 from .clock import local_now, stamp
 from .heartbeat import Heartbeat
 from .memory import core_memory
@@ -24,6 +24,7 @@ from .tools import (
     lights_tool,
     memory_tool,
     message_tool,
+    show_tool,
     terminal_linux,
     web_tool,
 )
@@ -445,6 +446,7 @@ class Amadeus:
                     SCHEMAS + memory_tool.SCHEMAS + terminal_linux.SCHEMAS
                     + message_tool.SCHEMAS + followup_tool.SCHEMAS + heartbeat_tool.SCHEMAS
                     + web_tool.SCHEMAS + calendar_tool.SCHEMAS + lights_tool.SCHEMAS + ask_tool.SCHEMAS
+                    + show_tool.SCHEMAS
                     + extensions.schemas()
                 ),
                 functions={
@@ -458,6 +460,7 @@ class Amadeus:
                     **calendar_tool.FUNCTIONS,
                     **lights_tool.FUNCTIONS,
                     **ask_tool.FUNCTIONS,
+                    **show_tool.FUNCTIONS,
                     # Local add-ons from AMADEUS_EXTENSIONS (extensions.py).
                     **extensions.functions(self),
                 },
@@ -467,8 +470,11 @@ class Amadeus:
             "research": ChatMode(
                 label="Research",
                 model=RESEARCH_MODEL,
-                schemas=web_tool.SCHEMAS + SCHEMAS + memory_tool.SCHEMAS + ask_tool.SCHEMAS,
-                functions={**web_tool.FUNCTIONS, **FUNCTIONS, **memory_functions, **ask_tool.FUNCTIONS},
+                schemas=web_tool.SCHEMAS + SCHEMAS + memory_tool.SCHEMAS + ask_tool.SCHEMAS + show_tool.SCHEMAS,
+                functions={
+                    **web_tool.FUNCTIONS, **FUNCTIONS, **memory_functions, **ask_tool.FUNCTIONS,
+                    **show_tool.FUNCTIONS,
+                },
                 note=RESEARCH_MODE_NOTE,
                 rounds=RESEARCH_ROUNDS,
             ),
@@ -866,6 +872,7 @@ class Amadeus:
                 # doesn't wait behind a slow web_fetch it was batched with.
                 preview.tool_result(first_id + n, call.function.name, content)
                 self._announce_approval(content, preview, interactive)
+                self._announce_show(content, preview, interactive)
                 return content
 
             # Tools block on shells, pty waits and file IO — run them in worker
@@ -910,6 +917,21 @@ class Amadeus:
         request = approvals.get(match[1]) if match else None
         if request:
             preview.emit({"type": "approval", **{k: request[k] for k in ("id", "command", "reason")}})
+
+    @staticmethod
+    def _announce_show(result: str, preview: _Preview, interactive: bool):
+        """show_files opened something: tell the web client to show it. A live
+        chat gets it in its own stream, so it opens on the device that asked;
+        a heartbeat has no stream, so every open client gets it."""
+        match = show_tool.SHOW_ID.search(result)
+        entry = viewer.get(match[1]) if match else None
+        if entry is None:
+            return
+        event = {"type": "show", **viewer.public(entry)}
+        if interactive and preview.on_event is not None:
+            preview.emit(event)
+        else:
+            outreach.broadcast(event)
 
     async def _finish(self, turns: list, reply: str, commit: bool = True,
                       options: list[str] | None = None) -> str:

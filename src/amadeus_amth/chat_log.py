@@ -34,6 +34,9 @@ INTERIM_MARK = "(interim)"
 # options, so the buttons come back after a reload.
 OPTIONS_MARK = "(options)"
 OPTIONS_SEP = " | "
+# A line under a reply that opened the viewer (show_files): the shows' ids,
+# so its card comes back after a reload (viewer.py keeps the files).
+SHOWN_MARK = "(shown)"
 
 # Each turn starts with "[HH:MM] User: " or "[HH:MM] Amadeus: "; any line that
 # doesn't is a continuation of a multi-line message.
@@ -63,7 +66,10 @@ def today_log() -> Path:
     return path
 
 
-def append_log(speaker: str, text: str, options: list[str] | None = None):
+def append_log(speaker: str, text: str, options: list[str] | None = None,
+               shown: list[str] | None = None):
+    if shown:
+        text = f"{text}\n{SHOWN_MARK} {' '.join(shown)}"
     if options:
         text = f"{text}\n{OPTIONS_MARK} {OPTIONS_SEP.join(options)}"
     with _lock, open(today_log(), "a", encoding="utf-8") as f:
@@ -89,6 +95,10 @@ def _parse(lines: list[str]) -> list[dict]:
         if sep and last.startswith(OPTIONS_MARK):
             turn["text"] = head
             turn["options"] = [o for o in last[len(OPTIONS_MARK):].strip().split(OPTIONS_SEP) if o]
+        head, sep, last = turn["text"].rpartition("\n")
+        if sep and last.startswith(SHOWN_MARK):
+            turn["text"] = head
+            turn["shown"] = last[len(SHOWN_MARK):].split()
     return turns
 
 

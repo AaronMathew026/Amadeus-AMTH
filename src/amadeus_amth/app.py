@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import (
     approvals, emotion, extensions, feedback, followups, outreach, quick_links, skills,
-    uploads,
+    uploads, viewer,
 )
 from .agent import (
     MAX_ITERATIONS_LIMIT,
@@ -120,6 +120,7 @@ app = FastAPI(lifespan=lifespan)
 app.include_router(uploads.router)
 app.include_router(emotion.router)
 app.include_router(quick_links.router)
+app.include_router(viewer.router)
 # Local add-ons (extensions.py) may bring their own routes.
 for _router in extensions.routers():
     app.include_router(_router)
@@ -235,6 +236,8 @@ async def run_chat(request: ChatRequest, on_event=None) -> dict:
             append_log("Amadeus", f"{INTERIM_MARK} {event['text']}")
         if event["type"] == "options":
             extras["options"] = event["options"]
+        if event["type"] == "show":
+            extras.setdefault("shown", []).append(event["id"])
         if on_event is not None:
             on_event(event)
 
@@ -248,8 +251,8 @@ async def run_chat(request: ChatRequest, on_event=None) -> dict:
             append_log("Amadeus", f"{INTERIM_MARK} (stopped before finishing)")
         raise
     if log:
-        append_log("Amadeus", reply, options=extras.get("options"))
-    result = {"response": reply, "options": extras.get("options") or []}
+        append_log("Amadeus", reply, options=extras.get("options"), shown=extras.get("shown"))
+    result = {"response": reply, "options": extras.get("options") or [], "shown": extras.get("shown") or []}
     result.update(extensions.reply_extras(request, reply))
     return result
 

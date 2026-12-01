@@ -272,9 +272,29 @@
   </div>
 </aside>
 
+<div class="viewer" id="viewer" role="dialog" aria-modal="true" aria-labelledby="viewer-title" hidden>
+  <div class="viewer-box">
+    <div class="viewer-head">
+      <h2 id="viewer-title"></h2>
+      <a class="icon-btn" id="viewer-open" target="_blank" rel="noopener" title="Open in a new tab" aria-label="Open in a new tab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
+      </a>
+      <a class="icon-btn" id="viewer-download" title="Download" aria-label="Download">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="viewer-close" aria-label="Close viewer">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="viewer-tabs" id="viewer-tabs" role="tablist"></div>
+    <div class="viewer-body" id="viewer-body"></div>
+  </div>
+</div>
+
 <script src="vendor/katex/katex.min.js"></script>
 <script src="lights.js"></script>
 <script src="app.js"></script>
+<script src="viewer.js"></script>
 <script src="extensions.js"></script>
 </body>
 </html>
