@@ -466,7 +466,7 @@ class Heartbeat:
             # needs memory, messaging and its own pacing tools. No memory
             # lookup either: the prompt is the same every time, so it would
             # recall the same things every time.
-            reply = await agent.chat(prompt, speak=False, mode="full", commit=False, recall=False)
+            reply = await agent.chat(prompt, mode="full", commit=False, recall=False)
             if post_reply and reply != agent.UNREACHABLE_REPLY:
                 if reply.strip().strip(".*`").upper() == ROUTINE_SKIP:
                     print("Heartbeat: routine skipped, already sent today")

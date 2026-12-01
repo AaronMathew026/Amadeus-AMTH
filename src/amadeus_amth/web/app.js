@@ -443,10 +443,17 @@ function autoGrow() {
 }
 
 
+// Extension points for local extensions, whose web half the server serves
+// as extensions.js after this file (extensions.py). Each list holds functions:
+//   request(body)          add fields to a /chat/stream request body
+//   reply(result)          a finished reply arrived: {response, options, ...}
+//   actions(turn, replies) add buttons to a reply's tag line; `replies` is
+//                          every reply that can take them, oldest first
+const extensionHooks = { request: [], reply: [], actions: [] };
+
 let turnCount = 0;
 const tMsgs = document.getElementById("t-msgs");
 const tLast = document.getElementById("t-last");
-const tVoice = document.getElementById("t-voice");
 
 // A reply that has no text yet: the typing dots, plus what is running when
 // the model is busy with tools.
@@ -508,7 +515,7 @@ function buildInterim(text, time = clock()) {
 // What Amadeus wrote mid-reply before going back to its tools ("let me
 // check"): a small message that stays in the chat. `before` is the reply
 // still being written, so it lands above it; from history it is appended in
-// order. It isn't counted as a message and can't be replayed.
+// order. It isn't counted as a message and gets no reply buttons.
 function addInterim(text, time = clock(), before = null) {
   document.body.classList.add("started");
   const turn = buildInterim(text, time);
@@ -622,9 +629,6 @@ function settle(card, text, ok) {
   card.classList.add(ok ? "approved" : "denied");
 }
 
-// Only the newest few replies can be replayed; the server keeps just that many clips.
-const REPLAY_LIMIT = 5;
-
 function tagButton(turn, cls, label, title) {
   const b = document.createElement("button");
   b.type = "button";
@@ -636,18 +640,15 @@ function tagButton(turn, cls, label, title) {
   return b;
 }
 
-// The buttons on replies: replay voice on the newest few, 👍 / 👎 on every
-// reply, and regenerate on the last one if it answers a message of yours.
+// The buttons on replies: any an extension adds, 👍 / 👎 on every reply, and
+// regenerate on the last one if it answers a message of yours.
 function syncActions() {
   if (viewingDay) return;
   const replies = [...log.querySelectorAll(".turn.bot[data-text]:not(.error)")];
-  const replayable = replies.slice(-REPLAY_LIMIT);
   const turns = [...log.querySelectorAll(".turn.bot, .turn.user")];
   const last = turns[turns.length - 1];
   for (const turn of log.querySelectorAll(".turn.bot")) {
-    const btn = turn.querySelector(".replay");
-    if (replayable.includes(turn)) btn || tagButton(turn, "replay", "▶ REPLAY", "Replay voice");
-    else btn?.remove();
+    for (const fn of extensionHooks.actions) fn(turn, replies);
 
     const ratable = turn.dataset.text && !turn.classList.contains("error") && !turn.classList.contains("proactive");
     if (ratable && !turn.querySelector(".rate")) {
@@ -708,27 +709,6 @@ async function rateReply(btn) {
   input.focus();
 }
 
-log.addEventListener("click", async (e) => {
-  const btn = e.target.closest(".replay");
-  if (!btn || btn.disabled) return;
-  const label = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = "… LOADING";
-  try {
-    const r = await postJson("/voice/replay", { text: btn.closest(".turn").dataset.text });
-    const { audio } = await r.json();
-    if (!audio) throw new Error("no audio");
-    voicePlayer.src = `${audio}?t=${Date.now()}`;
-    await voicePlayer.play();
-  } catch {
-    btn.textContent = "✕ FAILED";
-    await new Promise((res) => setTimeout(res, 1500));
-  } finally {
-    btn.textContent = label;
-    btn.disabled = false;
-  }
-});
-
 function fill(bubble, text, isError) {
   setBody(bubble, text, !isError);
   const turn = bubble.closest(".turn");
@@ -771,7 +751,7 @@ async function* sseEvents(response) {
 }
 
 // Shows the reply in `bubble` while /chat/stream writes it, and resolves with
-// the finished one: the same {response, audio} /chat returns, which the
+// the finished one: the same {response, options} /chat returns, which the
 // caller renders over the draft. The draft is repainted at most once a frame,
 // since every paint re-renders its markdown from the top.
 async function streamReply(response, bubble) {
@@ -915,11 +895,13 @@ async function exchange(text, toUpload = [], { regenerate = false } = {}) {
 
   try {
     const files = await uploadAll(toUpload);
+    const body = { message: text, files, regenerate };
+    for (const fn of extensionHooks.request) fn(body);
     const r = await api("/chat/stream", {
       method: "POST",
       // Without this the server answers in the NDJSON an older app.js expects.
       headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      body: JSON.stringify({ message: text, files, speak: voiceEnabled.checked, regenerate }),
+      body: JSON.stringify(body),
     });
     if (!r.ok) throw new Error(`server returned ${r.status}`);
     const result = await streamReply(r, pending);
@@ -930,7 +912,7 @@ async function exchange(text, toUpload = [], { regenerate = false } = {}) {
     } else {
       fill(pending, result.response);
       showOptions(turn, result.options);
-      playVoice(result.audio);
+      for (const fn of extensionHooks.reply) fn(result);
       react(result.response);
     }
     if (following) scrollDown();
@@ -1118,9 +1100,6 @@ const hkPrompt = document.getElementById("hk-prompt");
 const saveHk = document.getElementById("save-hk");
 const resetHk = document.getElementById("reset-hk");
 const hkNote = document.getElementById("hk-note");
-const voiceEnabled = document.getElementById("voice-enabled");
-const voicePlayer = document.getElementById("voice-player");
-const VOICE_ENABLED_KEY = "amadeus:voice-enabled";
 const modeInputs = [...document.querySelectorAll('input[name="chat-mode"]')];
 const modePill = document.getElementById("mode-pill");
 const modeNote = document.getElementById("mode-note");
@@ -1717,15 +1696,6 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode */ } },
 };
 
-function syncVoiceLabel() { tVoice.textContent = voiceEnabled.checked ? "ON" : "OFF"; }
-voiceEnabled.checked = store.get(VOICE_ENABLED_KEY) !== "0";
-syncVoiceLabel();
-voiceEnabled.addEventListener("change", () => {
-  store.set(VOICE_ENABLED_KEY, voiceEnabled.checked ? "1" : "0");
-  syncVoiceLabel();
-  if (!voiceEnabled.checked) voicePlayer.pause();
-});
-
 const lightsEnabled = document.getElementById("lights-enabled");
 const LIGHTS_ENABLED_KEY = "amadeus:lights-enabled";
 function applyLights() {
@@ -1738,14 +1708,6 @@ lightsEnabled.addEventListener("change", () => {
   store.set(LIGHTS_ENABLED_KEY, lightsEnabled.checked ? "1" : "0");
   applyLights();
 });
-
-function playVoice(path) {
-  if (!voiceEnabled.checked || !path) return;
-  voicePlayer.src = `${path}?t=${Date.now()}`;
-  voicePlayer.play().catch(() => {
-    // Browsers can reject playback when the page is no longer user-activated.
-  });
-}
 
 document.getElementById("today").textContent = new Date()
   .toLocaleDateString([], { weekday: "short", year: "numeric", month: "short", day: "numeric" })

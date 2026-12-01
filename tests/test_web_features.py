@@ -110,7 +110,7 @@ def test_attached_images_are_shown_to_the_model(workspace, make_agent):  # noqa:
     assert "uploads/1-pasted.png — it's included" in message and "hello" in message
 
     bot = make_agent("A cat.")
-    asyncio.run(bot.chat(message, speak=False, images=images))
+    asyncio.run(bot.chat(message, images=images))
     first = bot.client.sent[0]
     assert next(m for m in first if m["role"] == "user").get("images") == images
     # Not committed: later requests don't carry the picture.

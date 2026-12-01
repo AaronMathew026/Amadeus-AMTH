@@ -34,7 +34,6 @@
     <dl class="telemetry">
       <div><dt>MSGS</dt><dd id="t-msgs">0</dd></div>
       <div><dt>LATENCY</dt><dd id="t-last">—</dd></div>
-      <div><dt>VOICE</dt><dd id="t-voice">ON</dd></div>
       <div><dt>MODE</dt><dd id="t-mode">—</dd></div>
       <div><dt>NEXT BEAT</dt><dd id="t-beat">—</dd></div>
     </dl>
@@ -225,15 +224,6 @@
     </section>
 
     <section class="field">
-      <label for="voice-enabled">Voice playback</label>
-      <p class="help">Play Amadeus responses automatically when audio is available.</p>
-      <label class="check-row">
-        <input type="checkbox" id="voice-enabled">
-        <span>Play generated responses</span>
-      </label>
-    </section>
-
-    <section class="field">
       <label for="lights-enabled">Face animation</label>
       <p class="help">Show the pixel face in the sidebar. It reacts to Amadeus's replies. Turning it off also stops the emotion lookups.</p>
       <label class="check-row">
@@ -259,7 +249,7 @@
     </section>
   </div>
 
-  <p class="panel-foot">Server settings apply to the running process and reset when it restarts, except the heartbeat and approvals, which are saved. Voice and face are saved in this browser.</p>
+  <p class="panel-foot">Server settings apply to the running process and reset when it restarts, except the heartbeat and approvals, which are saved. The face setting is saved in this browser.</p>
 </aside>
 
 <aside class="panel" id="history-panel" role="dialog" aria-modal="true" aria-labelledby="history-title" hidden>
@@ -282,10 +272,9 @@
   </div>
 </aside>
 
-<audio id="voice-player" preload="none"></audio>
-
 <script src="vendor/katex/katex.min.js"></script>
 <script src="lights.js"></script>
 <script src="app.js"></script>
+<script src="extensions.js"></script>
 </body>
 </html>

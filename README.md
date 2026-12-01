@@ -29,11 +29,11 @@ src/amadeus_amth/
   followups.py            check-ins the agent schedules for itself
   approvals.py            risky terminal commands waiting for the user's OK
   feedback.py             👍 / 👎 on replies
-  speech.py               the voice-friendly version of a reply
   deepthink.py            DeepThink: parallel drafts, a judge, a retry
   skills.py               the skills index; seeds workspace/skills
   seed_skills/            the playbooks shipped with the code (SKILL.md files)
   models.py               request schemas
+  extensions.py           loads machine-local add-ons (AMADEUS_EXTENSIONS)
   memory/str_memory.py    short-term rolling conversation memory
   memory/lt_memory.py     LongTermMemory — durable facts in a local ChromaDB
                           store, embedded with bge-m3 via Ollama
@@ -117,9 +117,6 @@ Serves on `http://127.0.0.2:8000`:
   `/approvals[/<id>]`, `POST /feedback` — what the dashboard and the chat's
   buttons call
 
-A reply never waits for its voice: the clip is generated in the background,
-and `GET /voice/<id>.mp3` holds the request until it is ready.
-
 Open `http://127.0.0.2:8000/` in a browser for the web UI. To chat from a
 terminal instead:
 
@@ -137,8 +134,7 @@ The agent can run shell commands, so the API is guarded:
 * **`AMADEUS_TOKEN`** — a shared secret. When set, everything except
   `/health` and `/login` needs it: scripts send `Authorization: Bearer
   <token>`, and the browser signs in once at `/login`, which sets a
-  long-lived HttpOnly cookie (so the PWA, the event stream and the voice
-  clips work too). Unset, the server logs a warning at startup.
+  long-lived HttpOnly cookie (so the PWA and the event stream work too). Unset, the server logs a warning at startup.
 * **Cross-site requests are refused**, token or not: a POST, PUT or DELETE
   whose `Origin` is neither the server itself nor listed in
   `AMADEUS_ALLOWED_ORIGINS` gets a 403, so no other web page open in your
@@ -323,10 +319,21 @@ restart. The heartbeat and routines always run as the full agent.
   options appear under its question; when a command needs approval, an
   Approve / Deny card does. Either way your answer goes back as a message.
 * **▲ / ▼** on every reply (a thumbs down asks what was off), **↻** on the
-  last one to answer it again, **▶ REPLAY** on the newest few.
+  last one to answer it again.
 * **History** (sidebar): every day's conversation, read-only, and a search
   across all of them.
 * Errors are explained in plain words, and a lost session sends you to sign in.
+
+## Local extensions
+
+`AMADEUS_EXTENSIONS` in `.env` points at add-ons that live outside the repo,
+for tools and integrations that only make sense on one machine. Each is
+imported at startup and can add agent tools (`SCHEMAS` / `FUNCTIONS`), a
+system-prompt section, routes (`router`), sidebar links, dashboard
+connections, extra fields on a `/chat` response (`on_reply`), and a script
+the web UI runs after `app.js` (`web_script`, served as `/extensions.js`;
+the `extensionHooks` lists at the top of `app.js` are its hook points). A
+broken extension is logged and skipped. See `extensions.py` for the details.
 
 ## Dashboard
 
@@ -430,8 +437,7 @@ All optional except `BASE_MODEL`:
 | `RESEARCH_MODEL` | Research mode's model (default `BASE_MODEL`) |
 | `DEEPTHINK_MODEL` | DeepThink's model (default `BASE_MODEL`) |
 | `SYSTEM_PROMPT` | the agent's base system prompt |
-| `VOICE_ID` | the ElevenLabs voice replies are spoken in — required for voice |
-| `TAGGING_PROMPT` | system prompt for the beam call that tags a reply for speech; unset, replies are spoken untagged |
+| `AMADEUS_EXTENSIONS` | machine-local add-ons to load: Python files, folders of them, or package folders (see below) |
 | `HOUSEKEEPING_PROMPT` | what each heartbeat beat sends the agent |
 | `HEARTBEAT_MINUTES` | the starting heartbeat interval (default 60) |
 | `AMADEUS_TIMEZONE` | the user's timezone, e.g. `Europe/London` (default: the server's) |

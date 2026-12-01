@@ -19,7 +19,7 @@ try:
         message = input("You: ")
         if not message.strip():
             continue
-        r = requests.post(f"{URL}/chat", json={"message": message, "speak": False}, headers=HEADERS, timeout=600)
+        r = requests.post(f"{URL}/chat", json={"message": message}, headers=HEADERS, timeout=600)
         if r.status_code != 200:
             print("Error:", r.status_code, r.text[:200])
             break

@@ -8,7 +8,6 @@ from dataclasses import dataclass
 import ollama
 from dotenv import load_dotenv
 
-from amadeus_amth import gen_voice
 
 from . import approvals, chat_log, deepthink, extensions, followups, skills
 from .clock import local_now, stamp
@@ -736,7 +735,6 @@ class Amadeus:
     async def chat(
         self,
         user_message: str,
-        speak: bool = True,
         mode: str | None = None,
         on_event=None,
         *,
@@ -761,11 +759,7 @@ class Amadeus:
         `images` are paths of pictures attached to the message (pasted or
         dropped into the chat). The model sees them with this exchange only:
         they are not committed, so they don't ride along with every later
-        request.
-
-        `speak=False` skips voice generation — the heartbeat has no listener.
-        The voice is generated in the background: the reply is returned as
-        soon as it is written, not once it has been spoken."""
+        request."""
         mode = self.modes[mode or self.chat_mode]
         preview = _Preview(on_event)
         # The loop talks to the model on top of `base`, a snapshot of shared
@@ -820,8 +814,8 @@ class Amadeus:
                 reply = strip_reasoning(await mode.pipeline(self, mode.model, context(), preview) or "")
                 if not reply.strip():
                     return UNREACHABLE_REPLY
-                return await self._finish(turns, reply, speak, commit)
-            return await self._tool_loop(mode, turns, context, preview, speak, commit, interactive)
+                return await self._finish(turns, reply, commit)
+            return await self._tool_loop(mode, turns, context, preview, commit, interactive)
         except asyncio.CancelledError:
             # The user pressed stop. Keep a trace so the next message isn't
             # answered as if this one had never been sent.
@@ -831,7 +825,7 @@ class Amadeus:
         finally:
             approvals.interactive.reset(token)
 
-    async def _tool_loop(self, mode, turns, context, preview, speak, commit, interactive) -> str:
+    async def _tool_loop(self, mode, turns, context, preview, commit, interactive) -> str:
         rounds = mode.rounds or self.max_iterations
         for _ in range(rounds):
             message = await self.call_model(mode.model, context(), tools=mode.schemas, preview=preview)
@@ -845,7 +839,7 @@ class Amadeus:
             # No tool calls means this is the actual reply to the user.
             if not message.tool_calls:
                 reply = await self._finalize_reply(message, context(), mode.model, preview)
-                return await self._finish(turns, reply, speak, commit)
+                return await self._finish(turns, reply, commit)
 
             # The model's turn joins this chat's local exchange so that on the
             # next pass it can see the tool calls it just asked for.
@@ -890,7 +884,7 @@ class Amadeus:
                 preview.update(question)
                 if options:
                     preview.emit({"type": "options", "options": options})
-                return await self._finish(turns, question, speak, commit, options=options)
+                return await self._finish(turns, question, commit, options=options)
 
         # The cap ran out mid-task. Often the work is already done and the last
         # round was only a closing tool call (a memory write, a log), so the
@@ -905,7 +899,7 @@ class Amadeus:
         reply = strip_reasoning(message.content or "") if message is not None else ""
         if not reply.strip():
             reply = f"Stopped after {rounds} rounds of tool calls without reaching an answer."
-        return await self._finish(turns, reply, speak, commit)
+        return await self._finish(turns, reply, commit)
 
     @staticmethod
     def _announce_approval(result: str, preview: _Preview, interactive: bool):
@@ -917,10 +911,10 @@ class Amadeus:
         if request:
             preview.emit({"type": "approval", **{k: request[k] for k in ("id", "command", "reason")}})
 
-    async def _finish(self, turns: list, reply: str, speak: bool, commit: bool = True,
+    async def _finish(self, turns: list, reply: str, commit: bool = True,
                       options: list[str] | None = None) -> str:
-        """Close the exchange with `reply`: commit it to memory in one piece,
-        start its voice in the background, and hand it back.
+        """Close the exchange with `reply`: commit it to memory in one piece
+        and hand it back.
 
         Interim text on the tool-call turns ("let me check") is dropped from
         what is committed: it helped the model keep its thread during the
@@ -935,6 +929,4 @@ class Amadeus:
                 if turn.get("role") == "assistant" and turn.get("tool_calls") else turn
                 for turn in turns
             ])
-        if speak:
-            gen_voice.speak(reply)
         return reply

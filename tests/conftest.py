@@ -21,7 +21,6 @@ os.environ["AMADEUS_ALLOWED_ORIGINS"] = ""
 os.environ["AMADEUS_CONFIRM_RISKY"] = "1"
 os.environ["BEAT_TRIAGE"] = "1"
 os.environ["SYSTEM_PROMPT"] = ""
-os.environ["ELEVEN_LABS_API_KEY"] = "test"
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 

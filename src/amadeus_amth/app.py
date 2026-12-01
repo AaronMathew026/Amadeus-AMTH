@@ -12,12 +12,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 
 from . import (
-    approvals, emotion, extensions, feedback, followups, gen_voice, outreach, quick_links, skills,
+    approvals, emotion, extensions, feedback, followups, outreach, quick_links, skills,
     uploads,
 )
 from .agent import (
@@ -56,7 +55,6 @@ from .tools import calendar_tool, terminal_linux, web_tool
 from .tools.workspace_tool import WORKSPACE_ROOT
 
 WEB_DIR = Path(__file__).parent / "web"
-VOICE_PATH = WORKSPACE_ROOT.parent / "voice" / "output.mp3"
 
 # How often an idle /events stream sends a comment line. It keeps proxies
 # from closing a quiet connection, and lets the server notice a client that
@@ -70,7 +68,7 @@ KEEPALIVE_SECONDS = 25
 #
 #   * AMADEUS_TOKEN: a shared secret. Set, every route but /health and /login
 #     needs it, as `Authorization: Bearer <token>` (scripts) or the cookie
-#     /login sets (the browser, the PWA, EventSource and <audio> included).
+#     /login sets (the browser, the PWA and EventSource included).
 #   * Cross-site requests are refused outright, token or not: a POST whose
 #     Origin is neither this server nor listed in AMADEUS_ALLOWED_ORIGINS
 #     never reaches a route. That alone stops any other web page open in the
@@ -212,7 +210,7 @@ _streaming: dict[str, asyncio.Task] = {}
 
 async def run_chat(request: ChatRequest, on_event=None) -> dict:
     """One exchange, for /chat and /chat/stream alike: log it, answer it, and
-    point at the reply's voice."""
+    let local extensions add to the response (extensions.py)."""
     agent = app.state.agent
     log = not request.ephemeral
     if request.regenerate:
@@ -242,7 +240,7 @@ async def run_chat(request: ChatRequest, on_event=None) -> dict:
 
     try:
         reply = await agent.chat(
-            message, speak=request.speak, on_event=relay,
+            message, on_event=relay,
             commit=not request.ephemeral, interactive=True, images=images,
         )
     except asyncio.CancelledError:
@@ -251,17 +249,9 @@ async def run_chat(request: ChatRequest, on_event=None) -> dict:
         raise
     if log:
         append_log("Amadeus", reply, options=extras.get("options"))
-    # Point at this reply's own clip, not output.mp3: when voice generation
-    # fails or a path returns without speaking, output.mp3 still holds the
-    # previous reply, and the UI would play that as if it were this one. The
-    # clip is usually still being generated at this point — the text no
-    # longer waits for its voice — and GET /voice/<id>.mp3 waits for it.
-    audio = None
-    if request.speak:
-        clip_id = gen_voice.voice_id_for(reply)
-        if gen_voice.has_clip(clip_id):
-            audio = f"/voice/{clip_id}.mp3"
-    return {"response": reply, "audio": audio, "options": extras.get("options") or []}
+    result = {"response": reply, "options": extras.get("options") or []}
+    result.update(extensions.reply_extras(request, reply))
+    return result
 
 
 @app.post("/chat")
@@ -286,7 +276,8 @@ async def chat_stream(request: ChatRequest, http_request: Request):
     {"type": "options", "options"}  the reply asks the user to pick one
     {"type": "status", "text"}      what the agent is doing while no reply text
                                     exists yet ("thinking", a DeepThink stage)
-    {"type": "done", "response", "audio", "options"}   the finished reply
+    {"type": "done", "response", "options", ...}   the finished reply, plus
+                                    any fields local extensions add
     {"type": "stopped"}             the user stopped it
     {"type": "error", "message"}    the exchange failed
 
@@ -411,47 +402,6 @@ def list_approvals():
 def give_feedback(request: FeedbackRequest):
     feedback.record(request.rating, request.text, request.prompt, request.note)
     return {"ok": True}
-
-
-# ---- voice ----
-
-class ReplayRequest(BaseModel):
-    text: str
-
-
-@app.post("/voice/replay")
-async def voice_replay(request: ReplayRequest):
-    """Audio for a reply the user wants to hear again. Clips of the last few
-    spoken replies are cached, so those cost nothing; anything else is
-    generated once and then cached too."""
-    text = request.text.strip()
-    if not text:
-        return {"error": "Nothing to speak."}
-    # A reply whose voice is still on its way joins that generation instead
-    # of paying for a second one.
-    clip_id = gen_voice.speak(text)
-    if await gen_voice.clip_path(clip_id) is None:
-        return {"error": "Voice generation failed."}
-    return {"audio": f"/voice/{clip_id}.mp3"}
-
-
-@app.get("/voice/output.mp3")
-def voice_output():
-    if not VOICE_PATH.is_file():
-        return {"error": "No generated voice is available."}
-    return FileResponse(VOICE_PATH, media_type="audio/mpeg")
-
-
-@app.get("/voice/{clip_id}.mp3")
-async def voice_clip(clip_id: str):
-    if not re.fullmatch(r"[0-9a-f]{16}", clip_id):
-        return {"error": "No generated voice is available."}
-    # A reply's clip is asked for the moment its text arrives, usually before
-    # the clip is finished; the request waits for it rather than failing.
-    path = await gen_voice.clip_path(clip_id)
-    if path is None:
-        return {"error": "No generated voice is available."}
-    return FileResponse(path, media_type="audio/mpeg")
 
 
 @app.get("/health")
@@ -726,6 +676,12 @@ def index_page():
 @app.get("/dashboard.html", include_in_schema=False)
 def dashboard_page():
     return versioned_page("dashboard.html")
+
+
+@app.get("/extensions.js", include_in_schema=False)
+def extensions_script():
+    """The web half of any local extensions (extensions.py); empty without them."""
+    return Response(extensions.web_script(), media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 class RevalidatingStaticFiles(StaticFiles):

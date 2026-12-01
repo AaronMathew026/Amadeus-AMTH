@@ -53,9 +53,7 @@ class FakeLongTerm:
 
 
 @pytest.fixture
-def make_agent(workspace, monkeypatch):
-    monkeypatch.setattr(agent_module.gen_voice, "speak", lambda text: "0" * 16)
-
+def make_agent(workspace):
     def build(*turns, memories=()):
         bot = Amadeus(model="test-model", lt_mem=FakeLongTerm(memories))
         bot.client = ScriptedClient(*turns)
@@ -71,7 +69,7 @@ def committed(bot):
 
 def test_recalled_memories_are_sent_but_not_committed(make_agent):
     bot = make_agent("Milo's doing great.", memories=[Memory("id1", "The user's dog is Milo", "2026-06-01", 0.8)])
-    reply = asyncio.run(bot.chat("how's my dog?", speak=False))
+    reply = asyncio.run(bot.chat("how's my dog?"))
     assert reply == "Milo's doing great."
     sent_user = bot.client.sent[0][-1]["content"]
     assert "The user's dog is Milo" in sent_user
@@ -81,29 +79,29 @@ def test_recalled_memories_are_sent_but_not_committed(make_agent):
 
 def test_short_messages_are_recalled_with_context(make_agent):
     bot = make_agent("Sure thing.", "Done.")
-    asyncio.run(bot.chat("Should I book the train to Leeds for Friday morning or afternoon?", speak=False))
-    asyncio.run(bot.chat("yes", speak=False))
+    asyncio.run(bot.chat("Should I book the train to Leeds for Friday morning or afternoon?"))
+    asyncio.run(bot.chat("yes"))
     assert bot.lt_mem.queries[-1].endswith("yes") and "Sure thing." in bot.lt_mem.queries[-1]
 
 
 def test_commit_false_leaves_the_conversation_alone(make_agent):
     bot = make_agent("logged")
-    asyncio.run(bot.chat("Heartbeat.", speak=False, commit=False, recall=False))
+    asyncio.run(bot.chat("Heartbeat.", commit=False, recall=False))
     assert committed(bot) == []
     assert bot.lt_mem.queries == []
 
 
 def test_empty_reply_never_resends_an_old_one(make_agent):
     bot = make_agent("An earlier answer about trains.", "", "")
-    asyncio.run(bot.chat("first", speak=False))
-    reply = asyncio.run(bot.chat("second", speak=False))
+    asyncio.run(bot.chat("first"))
+    reply = asyncio.run(bot.chat("second"))
     assert reply == LOST_THREAD_REPLY
 
 
 def test_ask_user_ends_the_turn_with_buttons(make_agent):
     bot = make_agent([tool_call("ask_user", question="Which file?", options=["notes.md", "plan.md", "plan.md"])])
     events = []
-    reply = asyncio.run(bot.chat("tidy my notes", speak=False, on_event=events.append, interactive=True))
+    reply = asyncio.run(bot.chat("tidy my notes", on_event=events.append, interactive=True))
     assert reply == "Which file?"
     assert {"type": "options", "options": ["notes.md", "plan.md"]} in events
     assert len(bot.client.sent) == 1  # no second model call: the user answers next
@@ -112,7 +110,7 @@ def test_ask_user_ends_the_turn_with_buttons(make_agent):
 
 def test_ask_user_on_a_heartbeat_is_refused(make_agent):
     bot = make_agent([tool_call("ask_user", question="?", options=["a", "b"])], "Messaged them instead.")
-    reply = asyncio.run(bot.chat("Heartbeat.", speak=False, commit=False))
+    reply = asyncio.run(bot.chat("Heartbeat.", commit=False))
     assert reply == "Messaged them instead."
     tool_turn = bot.client.sent[1][-1]
     assert tool_turn["role"] == "tool" and tool_turn["content"].startswith("Error: ask_user only works")
@@ -122,7 +120,7 @@ def test_tool_cards_and_trimmed_commit(make_agent, monkeypatch):
     bot = make_agent([tool_call("read_file", path="big.txt")], "It's long.")
     (bot_ws := agent_module.FUNCTIONS["write_file"])("big.txt", "q" * 5000)
     events = []
-    asyncio.run(bot.chat("read big.txt", speak=False, on_event=events.append))
+    asyncio.run(bot.chat("read big.txt", on_event=events.append))
     kinds = [e["type"] for e in events]
     assert "tools" in kinds and "tool_result" in kinds
     call = next(e for e in events if e["type"] == "tools")["calls"][0]
@@ -137,7 +135,7 @@ def test_risky_command_shows_an_approval_card(make_agent, monkeypatch):
     monkeypatch.setattr(agent_module.terminal_linux, "ACCESS_LEVEL", agent_module.terminal_linux.AccessLevel.MEDIUM)
     bot = make_agent([tool_call("run_command", command="rm -rf build")], "That deletes build/; OK?")
     events = []
-    asyncio.run(bot.chat("clean the build", speak=False, on_event=events.append, interactive=True))
+    asyncio.run(bot.chat("clean the build", on_event=events.append, interactive=True))
     approval = next(e for e in events if e["type"] == "approval")
     assert approval["command"] == "rm -rf build" and "recursively" in approval["reason"]
 
@@ -161,7 +159,7 @@ def test_stop_keeps_a_trace(make_agent):
     async def run():
         bot = make_agent()
         bot.client = Hanging()
-        task = asyncio.create_task(bot.chat("write me an essay", speak=False))
+        task = asyncio.create_task(bot.chat("write me an essay"))
         await asyncio.sleep(0.05)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -237,7 +235,7 @@ def test_unreachable_model_leaves_followups_due(make_agent, monkeypatch):
 def test_thinking_is_announced_before_the_reply(make_agent):
     bot = make_agent([tool_call("list_files")], "Here they are.")
     events = []
-    asyncio.run(bot.chat("what's in my workspace?", speak=False, on_event=events.append))
+    asyncio.run(bot.chat("what's in my workspace?", on_event=events.append))
     kinds = [e["type"] for e in events]
     # Once before the tool round, once before the reply, ahead of any text.
     assert [e for e in events if e["type"] == "status"] == [{"type": "status", "text": "thinking"}] * 2
@@ -267,7 +265,7 @@ def test_each_tool_result_arrives_when_its_call_finishes(make_agent):
         if event["type"] == "tool_result" and event["name"] == "fast_tool":
             release.set()  # the slow call only finishes once the fast one is reported
 
-    reply = asyncio.run(bot.chat("go", speak=False, on_event=on_event))
+    reply = asyncio.run(bot.chat("go", on_event=on_event))
     assert reply == "Both done."
     results = [e["name"] for e in events if e["type"] == "tool_result"]
     assert results == ["fast_tool", "slow_tool"]
@@ -277,8 +275,8 @@ def test_each_tool_result_arrives_when_its_call_finishes(make_agent):
 
 def test_the_system_prompt_is_reread_for_every_chat(make_agent, workspace):
     bot = make_agent("one", "two")
-    asyncio.run(bot.chat("hi", speak=False))
+    asyncio.run(bot.chat("hi"))
     (workspace / "CORE_MEMORY.md").write_text("Exam on Friday.", encoding="utf-8")
-    asyncio.run(bot.chat("and now?", speak=False))
+    asyncio.run(bot.chat("and now?"))
     assert "Exam on Friday." in bot.client.sent[1][0]["content"]
     assert "Exam on Friday." in bot.str_mem.memory[0]["content"]

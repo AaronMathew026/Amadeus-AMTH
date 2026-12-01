@@ -232,7 +232,7 @@ kbd { font: inherit; padding: 1px 4px; border: 1px solid var(--line-hi); }
 #stop svg { width: 15px; height: 15px; }
 #send[hidden], #stop[hidden] { display: none; }
 
-/* reply actions: replay, rating, regenerate */
+/* reply actions: rating, regenerate, and any an extension adds */
 .tag .act { padding: 0; border: 0; background: transparent; cursor: pointer; color: var(--muted); font: inherit; letter-spacing: inherit; opacity: .55; }
 .tag .act:hover:not(:disabled), .tag .act.on { color: var(--accent); opacity: 1; }
 /* the first action button pushes the group to the right */

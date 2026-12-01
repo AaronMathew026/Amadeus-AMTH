@@ -1,8 +1,10 @@
 """Local extensions: machine-specific tools and integrations kept out of the repo.
 
 `AMADEUS_EXTENSIONS` in .env lists Python files (or directories of them),
-separated by commas or the OS path separator. Each is imported once at
-startup and may define any of:
+separated by commas or the OS path separator. A directory with an
+__init__.py is loaded as one package, so it can split itself into modules
+and import them relatively. Each is imported once at startup and may define
+any of:
 
   SCHEMAS              tool schemas, added to the full agent's toolbox
   FUNCTIONS            {name: callable} for those schemas, or instead
@@ -14,6 +16,12 @@ startup and may define any of:
                        client's sidebar ("icon" is SVG inner markup, 24x24)
   connections()        -> {name: bool}, merged into the dashboard's list
   setup(agent)         called once the agent exists
+  on_reply(request, reply) -> dict, extra fields for a /chat response;
+                       `request.model_extra` holds any fields the client
+                       sent beyond the standard ones
+  web_script()         -> str, JavaScript the web client runs after app.js
+                       (served as /extensions.js; its hooks are the
+                       `extensionHooks` lists at the top of app.js)
 
 A tool returning text that contains "NEEDS_APPROVAL [<id>]" for an id from
 approvals.request() gets the same Approve / Deny card as a terminal command.
@@ -39,7 +47,9 @@ def _paths() -> list[Path]:
         if not part:
             continue
         path = Path(part).expanduser()
-        if path.is_dir():
+        if (path / "__init__.py").is_file():
+            out.append(path)
+        elif path.is_dir():
             out += sorted(p for p in path.glob("*.py") if not p.name.startswith("_"))
         elif path.is_file():
             out.append(path)
@@ -55,7 +65,11 @@ def load() -> list[ModuleType]:
     for path in _paths():
         name = f"amadeus_ext_{path.stem}"
         try:
-            spec = importlib.util.spec_from_file_location(name, path)
+            if path.is_dir():
+                spec = importlib.util.spec_from_file_location(
+                    name, path / "__init__.py", submodule_search_locations=[str(path)])
+            else:
+                spec = importlib.util.spec_from_file_location(name, path)
             module = importlib.util.module_from_spec(spec)
             sys.modules[name] = module
             spec.loader.exec_module(module)
@@ -112,3 +126,15 @@ def connections() -> dict:
     for module in load():
         out.update(_call(module, "connections", default={}) or {})
     return out
+
+
+def reply_extras(request, reply: str) -> dict:
+    out = {}
+    for module in load():
+        out.update(_call(module, "on_reply", request, reply, default={}) or {})
+    return out
+
+
+def web_script() -> str:
+    parts = [s for module in load() if (s := _call(module, "web_script", default=""))]
+    return "\n;\n".join(parts)

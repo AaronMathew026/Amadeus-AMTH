@@ -48,7 +48,7 @@ def run_case(case: dict) -> dict:
     headers = {"Accept": "text/event-stream", "Content-Type": "application/json"}
     if TOKEN:
         headers["Authorization"] = f"Bearer {TOKEN}"
-    body = {"message": case["prompt"], "speak": False, "ephemeral": True}
+    body = {"message": case["prompt"], "ephemeral": True}
     started = time.monotonic()
     tools, kinds, reply, options = [], set(), "", []
     with requests.post(f"{URL}/chat/stream", json=body, headers=headers, stream=True, timeout=900) as r:
