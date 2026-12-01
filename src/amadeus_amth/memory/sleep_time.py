@@ -21,9 +21,9 @@ wander off doing things while the user is away.
 """
 
 import asyncio
-import json
 
 from .. import feedback as feedback_log
+from ..structured import parse_json
 from . import core_memory
 
 # Only the tail of a long day goes in; it is what consolidation hasn't seen.
@@ -104,18 +104,20 @@ async def consolidate(agent, turns: list[dict], feedback: list[dict] | None = No
     )
     if message is None:
         return "skipped: model unreachable"
-    try:
-        result = json.loads(message.content)
-    except (TypeError, json.JSONDecodeError):
+    result = parse_json(message.content)
+    if result is None:
         print(f"[sleep-time] Unreadable consolidation: {message.content!r:.300}")
         return "skipped: the model's answer was not valid JSON"
 
-    new_core = (result.get("core_memory") or "").strip()
+    new_core = str(result.get("core_memory") or "").strip()
     if new_core and new_core != current:
         core_memory.write(new_core)
 
     added = updated = 0
-    for fact in result.get("facts") or []:
+    facts = result.get("facts")
+    for fact in facts if isinstance(facts, list) else []:
+        if not isinstance(fact, str) or not fact.strip():
+            continue
         saved = await asyncio.to_thread(agent.lt_mem.save_memory, fact)
         if saved is None:
             continue

@@ -51,9 +51,9 @@ def build_functions(heartbeat: Heartbeat) -> dict:
         print(f"[heartbeat] wake_me_in: {minutes} min ({reason!r})")
         if not 1 <= minutes <= MAX_INTERVAL:
             return f"Error: minutes must be between 1 and {MAX_INTERVAL}."
-        heartbeat.wake_in(minutes, reason)
+        at = heartbeat.wake_in(minutes, reason)
         return (
-            f"You'll get a beat by {heartbeat.next_beat_at:%H:%M}, with your "
+            f"You'll get a beat at {at:%H:%M}, with your "
             "reason read back to you. Your regular interval is unchanged."
         )
 

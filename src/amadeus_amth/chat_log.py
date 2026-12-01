@@ -114,12 +114,20 @@ def read_log(
 
 
 def last_user_time() -> datetime | None:
-    """When the user last sent a message today, or None if they haven't yet."""
-    user_turns = [t for t in read_log() if t["role"] == "user"]
-    if not user_turns:
-        return None
-    hour, minute = map(int, user_turns[-1]["time"].split(":"))
-    return local_now().replace(hour=hour, minute=minute, second=0, microsecond=0)
+    """When the user last sent a message, today or yesterday; None if neither.
+
+    Yesterday counts so that just after midnight a conversation still going
+    doesn't read as "not today": the heartbeat would tell itself the user had
+    gone quiet, and consolidation would start rewriting memory mid-chat."""
+    now = local_now()
+    for back in (0, 1):
+        day = now.date() - timedelta(days=back)
+        user_turns = [t for t in read_log(day=None if back == 0 else day) if t["role"] == "user"]
+        if user_turns:
+            hour, minute = map(int, user_turns[-1]["time"].split(":"))
+            moment = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            return moment - timedelta(days=back)
+    return None
 
 
 def recent_proactive(limit: int = 5) -> list[dict]:

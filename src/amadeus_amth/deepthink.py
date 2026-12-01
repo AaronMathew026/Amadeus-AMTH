@@ -17,7 +17,8 @@ or the web belongs to the full agent or Research Mode.
 """
 
 import asyncio
-import json
+
+from .structured import parse_json
 
 ANGLES = (
     "Work from first principles: derive the answer step by step and check each step before moving on.",
@@ -77,12 +78,12 @@ async def _judge(agent, model, context, drafts) -> dict:
         context + [{"role": "user", "content": JUDGE_PROMPT.format(n=len(drafts), drafts=_numbered(drafts))}],
         format=JUDGE_FORMAT,
     )
-    try:
-        return json.loads(message.content)
-    except (AttributeError, TypeError, json.JSONDecodeError):
+    review = parse_json(getattr(message, "content", None))
+    if review is None:
         # A judge that can't be read shouldn't throw the drafts away.
         print(f"[deepthink] Unreadable review: {getattr(message, 'content', None)!r:.300}")
         return {"verdict": "accept", "critique": "(no review available)"}
+    return review
 
 
 async def run(agent, model, context, preview) -> str | None:
@@ -108,4 +109,4 @@ async def run(agent, model, context, preview) -> str | None:
         context + [{"role": "user", "content": FINAL_PROMPT.format(drafts=_numbered(drafts), critique=critique)}],
         preview=preview,
     )
-    return final.content if final is not None else drafts[0]
+    return (final.content if final is not None else "") or drafts[0]

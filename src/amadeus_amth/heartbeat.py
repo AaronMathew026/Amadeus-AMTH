@@ -44,6 +44,7 @@ from datetime import datetime, timedelta
 from . import chat_log, feedback, followups, outreach
 from .clock import TIMEZONE, ago, coerce, local_now, quiet_ends_at, quiet_label, quiet_now  # noqa: F401 (re-exported)
 from .memory import core_memory, sleep_time
+from .structured import parse_json
 from .tools.workspace_tool import WORKSPACE_ROOT
 
 STATE_PATH = WORKSPACE_ROOT / "state" / "heartbeat.json"
@@ -75,8 +76,13 @@ ROUTINE_PROMPT = (
     "skills/{skill}/SKILL.md and follow it. Your final reply is sent to them "
     "as a message from you, so write it to them in your own voice from "
     "SOUL.md, with its priorities (their wellbeing, then university, then "
-    "everything else), as short as the playbook allows."
+    "everything else), as short as the playbook allows. If your recent "
+    "messages above show you have already sent them today's {label_lower} "
+    "(or the same thing under another name), reply with exactly "
+    f"{{skip}} and nothing will be sent."
 )
+# A routine's reply that means "already done": nothing is sent.
+ROUTINE_SKIP = "SKIP"
 
 TRIAGE_PROMPT = (
     "You decide whether this heartbeat needs a full run of the assistant (with "
@@ -159,7 +165,21 @@ class Heartbeat:
         self.last_full_beat = _parse(state.get("last_full_beat"))
 
         self.next_beat_at = local_now() + timedelta(minutes=self.interval)
-        self.wake_reason = None   # set by wake_me_in, read out on that beat
+        # Beats booked with wake_me_in, [{"at", "reason"}], soonest first. Kept
+        # apart from the regular pace: a booking used to be just an earlier
+        # next_beat_at plus a reason, so the next hourly beat picked the reason
+        # up early. A 05:45 booking made at 01:00 ran in full at 02:00, in
+        # quiet hours, booked itself again, and so on every hour all night.
+        # Saved, so a restart doesn't forget them.
+        self.wakes = [
+            {"at": at, "reason": str(w.get("reason") or "")}
+            for w in state.get("wakes") or []
+            if isinstance(w, dict) and (at := _parse(w.get("at")))
+            # One that fell due hours ago, while the server was down, is no
+            # use any more (a "05:45 pre-wake" at noon); same grace as routines.
+            and at + ROUTINE_GRACE > local_now()
+        ]
+        self.wakes.sort(key=lambda w: w["at"])
         self.last_beat = None     # {"at", "reply", "skipped"}
         self._followup_retry_at = None
         self._loop = None
@@ -185,6 +205,7 @@ class Heartbeat:
             "consolidated": self.consolidated,
             "feedback_seen": self.feedback_seen,
             "last_full_beat": _iso(self.last_full_beat),
+            "wakes": [{"at": _iso(w["at"]), "reason": w["reason"]} for w in self.wakes],
         }
         STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
@@ -236,12 +257,45 @@ class Heartbeat:
         else:
             self._changed_now()
 
-    def wake_in(self, minutes: float, reason: str = ""):
-        """One beat sooner than planned; the interval itself is unchanged.
-        A booked beat always runs in full, quiet hours included."""
-        self.next_beat_at = min(self.next_beat_at, local_now() + timedelta(minutes=minutes))
-        self.wake_reason = reason or "booked with wake_me_in"
+    # Two bookings this close together are one: the newer reason replaces the
+    # older (the latest instruction wins, and an n8n event batch that grows
+    # doesn't stack up copies of itself).
+    WAKE_MERGE = timedelta(minutes=1)
+
+    def wake_in(self, minutes: float, reason: str = "") -> datetime:
+        """Book one extra beat `minutes` from now; the regular pace is
+        unchanged. A booked beat always runs in full, quiet hours included,
+        and only once its time has come. Returns when it will run."""
+        at = local_now() + timedelta(minutes=minutes)
+        reason = reason or "booked with wake_me_in"
+        near = next((w for w in self.wakes if abs(w["at"] - at) <= self.WAKE_MERGE), None)
+        if near is not None:
+            near["at"], near["reason"] = min(near["at"], at), reason
+        else:
+            self.wakes.append({"at": at, "reason": reason})
+        self.wakes.sort(key=lambda w: w["at"])
         self._changed_now()
+        return min(at, near["at"]) if near else at
+
+    @property
+    def wake_reason(self) -> str | None:
+        """The reason of the soonest booked beat, or None when none is booked."""
+        return self.wakes[0]["reason"] if self.wakes else None
+
+    def _take_due_wakes(self) -> str | None:
+        """The reasons of every booking whose time has come, removed; None if none has."""
+        now = local_now()
+        due = [w for w in self.wakes if w["at"] <= now]
+        if not due:
+            return None
+        self.wakes = [w for w in self.wakes if w["at"] > now]
+        self._save()
+        reasons = list(dict.fromkeys(w["reason"] for w in due))
+        return reasons[0] if len(reasons) == 1 else "\n".join(f"- {r}" for r in reasons)
+
+    def next_wake(self) -> datetime:
+        """When the next beat of any kind runs: the regular one or a booking."""
+        return min([self.next_beat_at, *(w["at"] for w in self.wakes[:1])])
 
     # ---- the loop ----
 
@@ -270,7 +324,7 @@ class Heartbeat:
         # Cleared before planning, so a change that lands while we plan
         # still wakes the wait below instead of being lost.
         self._changed.clear()
-        candidates = [self.next_beat_at, *(slot for _, slot in self._routine_slots())]
+        candidates = [self.next_wake(), *(slot for _, slot in self._routine_slots())]
         followup = self._followup_wake()
         if followup is not None:
             candidates.append(followup)
@@ -288,7 +342,7 @@ class Heartbeat:
                 for routine, slot in self._routine_slots():
                     if slot <= local_now():
                         await self.run_routine(agent, routine)
-                if local_now() >= self.next_beat_at or self._followups_ready():
+                if local_now() >= self.next_wake() or self._followups_ready():
                     await self.beat(agent)
             except asyncio.CancelledError:
                 raise
@@ -352,11 +406,14 @@ class Heartbeat:
             ],
             format=TRIAGE_FORMAT,
         )
-        try:
-            verdict = json.loads(message.content)
-            return bool(verdict.get("act")), str(verdict.get("reason") or "").strip() or "no reason given"
-        except (AttributeError, TypeError, json.JSONDecodeError):
+        verdict = parse_json(getattr(message, "content", None))
+        if verdict is None:
+            print(f"Heartbeat: unreadable triage {getattr(message, 'content', None)!r:.200}")
             return True, "triage unavailable"
+        act = verdict.get("act")
+        # "false" as a string is still a no.
+        act = act.strip().lower() == "true" if isinstance(act, str) else bool(act)
+        return act, str(verdict.get("reason") or "").strip() or "no reason given"
 
     def _record_beat(self, text: str, skipped: bool, log: bool = True):
         if log:
@@ -367,13 +424,15 @@ class Heartbeat:
         outreach.broadcast({"type": "heartbeat"})
 
     async def beat(self, agent):
-        # Rescheduled first, so a beat that fails can't fire again at once.
+        # A booked beat leaves the regular pace alone; a regular one is
+        # rescheduled first, so a beat that fails can't fire again at once.
         # A set_heartbeat call during the beat reschedules on top of this.
-        self.next_beat_at = local_now() + timedelta(minutes=self.interval)
-        print("Heartbeat: beat")
+        reason = self._take_due_wakes()
+        if local_now() >= self.next_beat_at:
+            self.next_beat_at = local_now() + timedelta(minutes=self.interval)
+        print("Heartbeat: beat" + (" (booked)" if reason else ""))
         await self._maybe_consolidate(agent)
 
-        reason, self.wake_reason = self.wake_reason, None
         if quiet_now() and not reason:
             # Not logged: one line per beat all night says nothing.
             return self._record_beat(f"skipped: quiet hours ({quiet_label()})", skipped=True, log=False)
@@ -409,7 +468,10 @@ class Heartbeat:
             # recall the same things every time.
             reply = await agent.chat(prompt, speak=False, mode="full", commit=False, recall=False)
             if post_reply and reply != agent.UNREACHABLE_REPLY:
-                await asyncio.to_thread(outreach.post, reply, push=True)
+                if reply.strip().strip(".*`").upper() == ROUTINE_SKIP:
+                    print("Heartbeat: routine skipped, already sent today")
+                else:
+                    await asyncio.to_thread(outreach.post, reply, push=True)
         finally:
             outreach.collecting.reset(token)
         await agent.remember_sent(sent)
@@ -421,7 +483,12 @@ class Heartbeat:
         self.routine_runs[routine.name] = local_now().date().isoformat()
         self._save()
         print(f"Heartbeat: {routine.label}")
-        prompt = ROUTINE_PROMPT.format(label=routine.label, skill=routine.skill)
+        # With what it has already sent: the agent sometimes delivers a brief
+        # itself from a booked beat (an early alarm, say), and the routine
+        # then sent the same brief a second time.
+        prompt = "\n".join(self._context_lines()) + "\n\n" + ROUTINE_PROMPT.format(
+            label=routine.label, label_lower=routine.label.lower(), skill=routine.skill, skip=ROUTINE_SKIP,
+        )
         await self._run_unprompted(agent, prompt, post_reply=True)
 
     async def _maybe_consolidate(self, agent):
@@ -429,20 +496,32 @@ class Heartbeat:
         if last_user and local_now() - last_user < CONSOLIDATE_AFTER_IDLE:
             return  # mid-conversation
 
-        today = local_now().date().isoformat()
+        now = local_now()
+        today = now.date().isoformat()
+        yesterday = (now.date() - timedelta(days=1)).isoformat()
         turns = chat_log.read_log()
-        seen = self.consolidated.get("turns", 0) if self.consolidated.get("date") == today else 0
-        unseen = turns[seen:]
+        done = self.consolidated
+        if done.get("date") == today:
+            unseen = turns[done.get("turns", 0):]
+        elif done.get("date") == yesterday:
+            # The date rolled over since the last pass: yesterday's tail
+            # (a late-night chat after it) still needs reading.
+            unseen = chat_log.read_log(day=yesterday)[done.get("turns", 0):] + turns
+        else:
+            unseen = turns
         ratings, total_ratings = feedback.since(self.feedback_seen)
         if not any(t["role"] == "user" for t in unseen) and not ratings:
             return
 
         summary = await sleep_time.consolidate(agent, unseen, ratings)
-        self.consolidated = {
-            "date": today, "turns": len(turns), "summary": summary,
-            "at": local_now().isoformat(timespec="minutes"),
-        }
-        if not summary.startswith("skipped"):
+        at = local_now().isoformat(timespec="minutes")
+        if summary.startswith("skipped"):
+            # A pass that failed (model unreachable, unreadable answer) hasn't
+            # read anything: those turns stay unseen for the next beat. Marking
+            # them read anyway lost that stretch of conversation for good.
+            self.consolidated = {**done, "summary": summary, "at": at}
+        else:
+            self.consolidated = {"date": today, "turns": len(turns), "summary": summary, "at": at}
             self.feedback_seen = total_ratings
         self._save()
 
@@ -456,8 +535,9 @@ class Heartbeat:
             "max_interval": MAX_INTERVAL,
             "agent_min_interval": AGENT_MIN_INTERVAL,
             "agent_can_adjust": self.agent_can_adjust,
-            "next_beat_at": self.next_beat_at.isoformat(timespec="seconds"),
+            "next_beat_at": self.next_wake().isoformat(timespec="seconds"),
             "wake_reason": self.wake_reason,
+            "wakes": [{"at": _iso(w["at"]), "reason": w["reason"]} for w in self.wakes],
             "request": self.request,
             "last_change": self.last_change,
             "last_beat": self.last_beat,

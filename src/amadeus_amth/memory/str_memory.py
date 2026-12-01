@@ -195,12 +195,20 @@ class STR_Memory():
                     {"role": "user", "content": transcript},
                 ],
             )
-            summary = (response.message.content or "").strip()
+            summary = (response.message.content or "").rsplit("</think>", 1)[-1].strip()
         except Exception as e:
-            # Better to lose the old context than to let memory grow forever.
             print(f"Condense memory error: {e}")
             summary = None
 
+        if not summary and self.conversation_chars() < 2 * self.max_chars:
+            # No summary (an error, or a thinking model that answered with
+            # nothing): keep the messages rather than drop them unsummarised.
+            # The next commit is still over budget, so it tries again. Only
+            # once memory is twice its budget is the old part dropped anyway,
+            # so a model that keeps failing can't let it grow forever.
+            print("[memory] Condense produced no summary; keeping the conversation for a retry.")
+            self._condensing = 0
+            return
         del self.memory[1 : 1 + len(snapshot)]
         self._condensing = 0
         if summary:

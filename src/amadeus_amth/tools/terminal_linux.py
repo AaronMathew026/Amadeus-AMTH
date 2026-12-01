@@ -159,10 +159,20 @@ _SUBSTITUTION = re.compile(r"\$\(|`|<\(|\$\{")
 _SYSTEM_DIRS = r"(?:etc|boot|usr|bin|sbin|lib|lib64|var/lib|var/log)"
 
 # Paths that nothing should ever be recursively deleted from.
+# A trailing slash or a quote around it changes nothing about what is deleted
+# ("rm -rf /usr/" used to get through where "rm -rf /usr" was refused).
 _ROOTISH = (
-    r"(?:/|/\*|/(?:etc|bin|sbin|usr|lib|lib64|boot|dev|proc|sys|var|home|root"
-    r"|srv|opt)(?:/\*)?)"
+    r"""["']?(?:/|/\*|/(?:etc|bin|sbin|usr|lib|lib64|boot|dev|proc|sys|var|home|root"""
+    r"""|srv|opt)/?(?:\*)?)["']?"""
 )
+# The home directory however it is written: ~, $HOME, ${HOME}, /home/<user>.
+_HOMEISH = (
+    r"""["']?(?:~|\$HOME|\$\{HOME\}|/home/[^/\s"';|&]+)/?(?:\*)?["']?"""
+)
+# The rest of an rm's arguments, up to the end of that command.
+_ARGS = r"[^;|&\n]*"
+# Where one argument ends.
+_ARG_END = r"(?=\s|$|[;|&)])"
 
 # Where a command name can start: the beginning of the line, or after something
 # that ends the previous one. Without this, every rule below matches its own
@@ -171,7 +181,11 @@ _ROOTISH = (
 # `;` or `|` inside a quoted string reads as a command boundary, so a command
 # with one of these words quoted after it can still be refused. Wrong-but-safe,
 # and rare enough to be worth the trade.
-_CMD_START = r"(?:^|[;|&(`{]\s*|\bsudo\s+|\bxargs\s+(?:-\S+\s+)*|\btime\s+)"
+_CMD_START = (
+    r"(?:^|[;|&(`{]\s*|\bsudo\s+|\bxargs\s+(?:-\S+\s+)*|\btime\s+"
+    # A command handed to a shell as a string: bash -c 'rm -rf ~'.
+    r"""|\b(?:ba|z|da|k)?sh\s+(?:-\S+\s+)*-c\s+["']\s*)"""
+)
 
 
 def _rule(pattern: str, reason: str) -> tuple[re.Pattern, str]:
@@ -181,12 +195,14 @@ def _rule(pattern: str, reason: str) -> tuple[re.Pattern, str]:
 # Refused at every level, UNRESTRICTED included. The common thread is that
 # there is no undo and nobody to ask afterwards.
 _CRITICAL_RULES = [
+    # Recursive (-r, -R, -fr, --recursive) with a system directory among
+    # its arguments, wherever it sits: "rm -rf ./build /usr/" too.
     _rule(
-        rf"{_CMD_START}rm\b(?:\s+-\S+)*\s+-\S*[rR]\S*(?:\s+-\S+)*\s+{_ROOTISH}(?:\s|$)",
+        rf"{_CMD_START}rm\b(?={_ARGS}\s(?:-[a-zA-Z]*[rR]|--recursive\b)){_ARGS}\s{_ROOTISH}{_ARG_END}",
         "recursively deletes a system directory",
     ),
     _rule(
-        rf"{_CMD_START}rm\b(?:\s+-\S+)*\s+(?:~|\$HOME)(?:/\*)?(?:\s|$)",
+        rf"{_CMD_START}rm\b{_ARGS}\s{_HOMEISH}{_ARG_END}",
         "deletes the home directory",
     ),
     _rule(
