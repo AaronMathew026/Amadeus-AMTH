@@ -1,8 +1,8 @@
-"""Small pure pieces: the clock, the persona name, the spoken version of a reply."""
+"""Small pure pieces: the clock and the persona name."""
 
 from datetime import datetime
 
-from amadeus_amth import clock, persona, speech
+from amadeus_amth import clock, persona
 from amadeus_amth.heartbeat import Routine
 
 
@@ -67,33 +67,3 @@ def test_persona_name_falls_back(workspace):
     (workspace / "IDENTITY.md").write_text("- **Name:** Nova ✨", encoding="utf-8")
     assert persona.persona_name() == "Nova"
 
-
-# ---- speech ----
-
-def test_speakable_drops_code_math_tables_and_markup():
-    reply = (
-        "**Merge sort** is $O(n \\log n)$. Here's why ✨\n\n"
-        "```python\ndef f():\n    pass\n```\n\n"
-        "| a | b |\n|---|---|\n| 1 | 2 |\n\n"
-        "- see [the docs](https://example.com)\n"
-    )
-    spoken = speech.speakable(reply)
-    assert "```" not in spoken and "def f" not in spoken
-    assert "|" not in spoken and "**" not in spoken and "$" not in spoken
-    assert "✨" not in spoken and "https" not in spoken
-    assert "Merge sort" in spoken and "log" in spoken
-    assert "code is on screen" in spoken and "table on screen" in spoken
-    assert "the docs" in spoken
-
-
-def test_speakable_cuts_long_replies_at_a_paragraph():
-    reply = "\n\n".join(f"Paragraph {n}. " + "word " * 40 for n in range(10))
-    spoken = speech.speakable(reply, limit=600)
-    assert len(spoken) < 700
-    assert spoken.startswith("Paragraph 0.")
-    assert spoken.endswith(speech.ON_SCREEN)
-
-
-def test_speakable_short_reply_unchanged():
-    assert speech.speakable("Morning! Nothing on fire.") == "Morning! Nothing on fire."
-    assert speech.speakable("```\nonly code\n```") == "(The code is on screen.)"

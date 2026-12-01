@@ -1,17 +1,19 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .agent import MAX_ITERATIONS_LIMIT, MIN_ITERATIONS
 from .heartbeat import MAX_INTERVAL, MIN_INTERVAL
 
 
 class ChatRequest(BaseModel):
+    # Fields beyond the ones below are kept and handed to local extensions
+    # (extensions.py), so an extension can take settings from its web half.
+    model_config = ConfigDict(extra="allow")
+
     message: str
     # Names returned by POST /upload for files attached to this message.
     files: list[str] = []
-    # False when voice is switched off in the UI: no TTS (ElevenLabs) calls at all.
-    speak: bool = True
     # Answer the last message again: the previous reply is dropped from the
     # conversation and the chat log first, and the message isn't logged twice.
     regenerate: bool = False
