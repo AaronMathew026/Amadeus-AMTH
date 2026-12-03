@@ -1,5 +1,6 @@
-/* Amadeus console. Flat colours, no blur, no always-on animation: the page does
-   no per-frame work while idle (the face swaps two frames every 450 ms). */
+/* Amadeus console. Flat colours, no blur, no always-on animation: the only
+   per-frame work while idle is the face, one small canvas redrawn every 60 ms
+   and stopped while the tab is hidden or the face is switched off. */
 :root {
   color-scheme: dark;
   --bg: #060409;

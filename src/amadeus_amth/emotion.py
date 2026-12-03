@@ -1,28 +1,51 @@
 """Emotion classifier for the sidebar lights (the animated face).
 
 The UI asks for this *after* a reply is already on screen, so the extra beam
-call never delays the answer. Any failure falls back to a neutral face.
+call never delays the answer. Any failure falls back to the default face.
 """
 
 import ollama
 from fastapi import APIRouter
 from pydantic import BaseModel
 
+# The agent's own faces, each with a hint so the model knows when it fits.
+# The other expressions explain themselves.
+AGENT_EMOTIONS = {
+    "Confident": "an ordinary answer, the calm default",
+    "Focused": "careful technical or step-by-step work",
+    "Thinking": "weighing options, planning, or not being sure yet",
+    "Powered Up": "a big task finished or a clear win",
+    "Alert": "a warning, an error, a risk, or something that needs the user now",
+}
 # Must match the EMOTIONS names in web/lights.js.
-EMOTIONS = [
+EMOTIONS = list(AGENT_EMOTIONS) + [
     "Happy", "Overjoyed", "Smiling", "Pouting", "Sad", "Crying", "Angry",
     "Surprised", "Embarrassed", "Sleepy", "In Love", "Winking", "Confused",
     "Cool", "Dizzy", "Hug",
 ]
-DEFAULT_EMOTION = "Smiling"
+DEFAULT_EMOTION = "Confident"
 MAX_CHARS = 1500
 
 PROMPT = (
-    "You pick the facial expression an assistant would make while saying the "
-    "message it is given. Choose exactly one from this list: "
+    "You pick the facial expression a capable AI agent would make while saying "
+    "the message it is given. Choose exactly one from this list: "
     + ", ".join(EMOTIONS)
+    + ". The agent's own faces fit these moments: "
+    + "; ".join(f"{name} for {hint}" for name, hint in AGENT_EMOTIONS.items())
     + ". Reply with the name only, nothing else."
 )
+
+
+def match(answer: str) -> str:
+    """The emotion named in the model's answer, or the default."""
+    answer = answer.strip().lower()
+    squashed = answer.replace(" ", "")
+    # Longest names first so "overjoyed" is not mistaken for a shorter match;
+    # "poweredup" or "inlove" without the space still count.
+    for name in sorted(EMOTIONS, key=len, reverse=True):
+        if name.lower() in answer or name.lower().replace(" ", "") in squashed:
+            return name
+    return DEFAULT_EMOTION
 
 client = ollama.AsyncClient()
 router = APIRouter()
@@ -45,15 +68,11 @@ async def classify(text: str) -> str:
                 {"role": "user", "content": text[:MAX_CHARS]},
             ],
         )
-        answer = (response.message.content or "").strip().lower()
+        answer = response.message.content or ""
     except Exception as e:
         print(f"[emotion] Classification failed: {e!r}")
         return DEFAULT_EMOTION
-    # Longest names first so "overjoyed" is not mistaken for a shorter match.
-    for name in sorted(EMOTIONS, key=len, reverse=True):
-        if name.lower() in answer:
-            return name
-    return DEFAULT_EMOTION
+    return match(answer)
 
 
 @router.post("/emotion")
