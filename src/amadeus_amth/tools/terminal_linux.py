@@ -174,7 +174,7 @@ _HOMEISH = (
     r"""["']?(?:~|\$HOME|\$\{HOME\}|/home/[^/\s"';|&]+)/?(?:\*)?["']?"""
 )
 # The rest of an rm's arguments, up to the end of that command.
-_ARGS = r"[^;|&\n]*"
+_RM_ARGS = r"[^;|&\n]*"
 # Where one argument ends.
 _ARG_END = r"(?=\s|$|[;|&)])"
 
@@ -202,11 +202,11 @@ _CRITICAL_RULES = [
     # Recursive (-r, -R, -fr, --recursive) with a system directory among
     # its arguments, wherever it sits: "rm -rf ./build /usr/" too.
     _rule(
-        rf"{_CMD_START}rm\b(?={_ARGS}\s(?:-[a-zA-Z]*[rR]|--recursive\b)){_ARGS}\s{_ROOTISH}{_ARG_END}",
+        rf"{_CMD_START}rm\b(?={_RM_ARGS}\s(?:-[a-zA-Z]*[rR]|--recursive\b)){_RM_ARGS}\s{_ROOTISH}{_ARG_END}",
         "recursively deletes a system directory",
     ),
     _rule(
-        rf"{_CMD_START}rm\b{_ARGS}\s{_HOMEISH}{_ARG_END}",
+        rf"{_CMD_START}rm\b{_RM_ARGS}\s{_HOMEISH}{_ARG_END}",
         "deletes the home directory",
     ),
     _rule(
@@ -307,19 +307,20 @@ _MEDIUM_RULES = [
 # when wrong. At UNRESTRICTED the MEDIUM rules above land here too, instead of
 # going through unasked. AMADEUS_CONFIRM_RISKY=0 turns the whole band off.
 CONFIRM_RISKY = (os.getenv("AMADEUS_CONFIRM_RISKY") or "1").strip().lower() not in ("0", "false", "no", "off")
-_ARGS = r"(?:[^\n;|&]*\s)?"
+# Any options and arguments before the one a rule looks for.
+_OPT_ARGS = r"(?:[^\n;|&]*\s)?"
 _CONFIRM_RULES = [
-    _rule(rf"{_CMD_START}rm\s+{_ARGS}(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b", "deletes files recursively"),
-    _rule(rf"{_CMD_START}git\s+push\s+{_ARGS}(?:-f\b|--force)", "force-pushes, rewriting the remote's history"),
-    _rule(rf"{_CMD_START}git\s+reset\s+{_ARGS}--hard\b", "throws away uncommitted work (git reset --hard)"),
-    _rule(rf"{_CMD_START}git\s+clean\s+{_ARGS}-[a-zA-Z]*f", "deletes untracked files (git clean)"),
-    _rule(rf"{_CMD_START}git\s+branch\s+{_ARGS}-D\b", "force-deletes a git branch"),
-    _rule(rf"{_CMD_START}git\s+checkout\s+{_ARGS}(?:--\s+\.|\.)(?:\s|$)", "discards uncommitted changes"),
+    _rule(rf"{_CMD_START}rm\s+{_OPT_ARGS}(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b", "deletes files recursively"),
+    _rule(rf"{_CMD_START}git\s+push\s+{_OPT_ARGS}(?:-f\b|--force)", "force-pushes, rewriting the remote's history"),
+    _rule(rf"{_CMD_START}git\s+reset\s+{_OPT_ARGS}--hard\b", "throws away uncommitted work (git reset --hard)"),
+    _rule(rf"{_CMD_START}git\s+clean\s+{_OPT_ARGS}-[a-zA-Z]*f", "deletes untracked files (git clean)"),
+    _rule(rf"{_CMD_START}git\s+branch\s+{_OPT_ARGS}-D\b", "force-deletes a git branch"),
+    _rule(rf"{_CMD_START}git\s+checkout\s+{_OPT_ARGS}(?:--\s+\.|\.)(?:\s|$)", "discards uncommitted changes"),
     _rule(rf"{_CMD_START}(?:pkill|killall)\b", "kills processes by name"),
     _rule(rf"{_CMD_START}kill\s+(?:-\S+\s+)*-(?:9|KILL|SIGKILL)\b", "force-kills a process"),
     _rule(rf"{_CMD_START}find\b[^\n;|&]*\s-delete\b", "deletes every file a search matches"),
     _rule(rf"{_CMD_START}find\b[^\n;|&]*-exec\s+rm\b", "deletes every file a search matches"),
-    _rule(rf"{_CMD_START}ch(?:mod|own)\s+{_ARGS}-[a-zA-Z]*R", "recursively changes ownership or permissions"),
+    _rule(rf"{_CMD_START}ch(?:mod|own)\s+{_OPT_ARGS}-[a-zA-Z]*R", "recursively changes ownership or permissions"),
     _rule(rf"{_CMD_START}dd\b", "writes raw data with dd"),
     _rule(rf"{_CMD_START}truncate\b", "truncates a file"),
 ]
