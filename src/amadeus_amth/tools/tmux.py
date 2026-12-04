@@ -57,6 +57,17 @@ MARK = re.compile(r"\x1b\]777;amth;(\d+)\x07")
 # A pane whose foreground process is one of these is sitting at its prompt.
 SHELLS = frozenset({"bash", "sh", "dash", "zsh", "fish"})
 
+# Full-screen programs: they redraw rather than print, so they are read as a
+# screen (capture) rather than from the output log, which holds only escapes.
+TUIS = frozenset({
+    "claude", "codex", "gemini", "aider", "vim", "nvim", "vi", "nano",
+    "htop", "top", "btop", "less", "man", "tig", "lazygit",
+})
+
+# A screen that hasn't changed for this long has settled: a program like
+# Claude Code animates while it works and sits still while it waits.
+SETTLE_SECONDS = 2.0
+
 # The log is cut back to empty once a command has finished and it has grown
 # past this, so a session left running for weeks doesn't fill the disk.
 LOG_LIMIT = 2_000_000
@@ -83,13 +94,13 @@ def _env() -> dict:
     return env
 
 
-def _tmux(*args: str, check: bool = True, user: bool = False) -> str:
+def _tmux(*args: str, check: bool = True, user: bool = False, input: str | None = None) -> str:
     """Run tmux on Amadeus's server, or with `user` on the user's own
     (default) one."""
     try:
         result = subprocess.run(
             [TMUX, *(() if user else ("-L", SOCKET)), *args],
-            capture_output=True, text=True, timeout=10, env=_env(),
+            capture_output=True, text=True, timeout=10, env=_env(), input=input,
         )
     except subprocess.TimeoutExpired:
         raise TmuxError(f"tmux {args[0]} did not answer within 10 s.") from None
@@ -162,10 +173,14 @@ def require(name: str) -> None:
         raise TmuxError(f"there is no session named '{name}'. Open: {known}.")
 
 
-def foreground(name: str) -> str | None:
+def foreground(name: str, user: bool = False) -> str | None:
     """What is running in the session, or None when it is at its prompt."""
-    command = _tmux("display-message", "-p", "-t", _pane(name), "#{pane_current_command}").strip()
+    command = _tmux("display-message", "-p", "-t", _pane(name), "#{pane_current_command}", user=user).strip()
     return None if command in SHELLS else command
+
+
+def is_tui(name: str, user: bool = False) -> bool:
+    return foreground(name, user) in TUIS
 
 
 def open_session(name: str, cwd: Path) -> None:
@@ -199,8 +214,13 @@ def close_session(name: str) -> None:
 # ---- typing ----
 
 def send(name: str, text: str, enter: bool = True, user: bool = False) -> None:
-    """Type `text` into the session, as keystrokes, and press Enter."""
-    if text:
+    """Type `text` into the session, as keystrokes, and press Enter. Text of
+    several lines goes in as one bracketed paste, so a program like Claude
+    Code takes it as one message instead of submitting at the first line."""
+    if "\n" in text:
+        _tmux("load-buffer", "-b", "amth", "-", user=user, input=text)
+        _tmux("paste-buffer", "-p", "-d", "-b", "amth", "-t", _pane(name), user=user)
+    elif text:
         _tmux("send-keys", "-t", _pane(name), "-l", "--", text, user=user)
         if enter:
             # An Enter in the same burst as the text reads as part of a paste
@@ -210,9 +230,10 @@ def send(name: str, text: str, enter: bool = True, user: bool = False) -> None:
         _tmux("send-keys", "-t", _pane(name), "Enter", user=user)
 
 
-def send_key(name: str, key: str, user: bool = False) -> None:
-    """Press one named key: C-c, Escape, Up, Tab, ..."""
-    _tmux("send-keys", "-t", _pane(name), key, user=user)
+def send_key(name: str, *keys: str, user: bool = False) -> None:
+    """Press named keys (C-c, Escape, Up, Tab, ...) in one burst: Claude Code
+    reads two Escapes only as "clear the input" when they come together."""
+    _tmux("send-keys", "-t", _pane(name), *keys, user=user)
 
 
 # ---- the user's own sessions, and screens ----
@@ -229,6 +250,22 @@ def capture(name: str, lines: int = 120, user: bool = False) -> str:
     redraw escapes rather than text."""
     out = _tmux("capture-pane", "-p", "-J", "-t", _pane(name), "-S", f"-{lines}", user=user)
     return "\n".join(line.rstrip() for line in out.rstrip().splitlines())
+
+
+def settled_screen(name: str, wait: float, user: bool = False, lines: int = 120) -> tuple[str, bool]:
+    """The screen once it has stopped changing for SETTLE_SECONDS, waiting
+    up to `wait` seconds: (screen, settled). How to wait for Claude Code to
+    finish its turn without knowing anything about its layout."""
+    deadline = time.monotonic() + wait
+    last, since = capture(name, lines, user), time.monotonic()
+    while time.monotonic() - since < SETTLE_SECONDS:
+        if time.monotonic() >= deadline:
+            return last, False
+        time.sleep(0.5)
+        now = capture(name, lines, user)
+        if now != last:
+            last, since = now, time.monotonic()
+    return last, True
 
 
 # ---- reading ----

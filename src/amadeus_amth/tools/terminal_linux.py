@@ -919,19 +919,30 @@ def terminal_run(command: str, name: str = "main", cwd: str = None, timeout: int
     )
 
 
+def _screen(name: str, wait: float, users: bool, lines: int = 120) -> str:
+    """A session's screen once it settles (up to `wait` s), as the model reads it."""
+    text, settled = tmux.settled_screen(name, wait, user=users, lines=lines)
+    if not users:
+        tmux.skip(name)  # the output log of a redrawing program is noise; the screen is the record
+    text = _truncate(text) or f"Session '{name}' shows nothing."
+    if not settled and wait >= tmux.SETTLE_SECONDS:
+        text += f"\n[the screen was still changing after {wait:.0f}s; if it's working, read again with a longer wait]"
+    return text
+
+
 @_tool
 def terminal_read(name: str = "main", wait: int = 2, screen: bool = False) -> str:
-    """Read what a session has printed since it was last read, or (screen, and
-    always for the user's own sessions) what it shows right now."""
+    """Read what a session has printed since it was last read, or its screen:
+    on request, for a full-screen program (Claude Code), and always for the
+    user's own sessions."""
     print(f"[terminal] terminal_read: session '{name}' (wait={wait}s, screen={screen})")
-    wait = max(0, min(int(wait or 0), 60))
+    wait = max(0, min(int(wait or 0), MAX_READ_WAIT))
     if tmux.AVAILABLE:
         users = _is_users(name)
         if not users and not tmux.exists(name):
             raise _unknown(name)
-        if screen or users:
-            time.sleep(wait)
-            return _truncate(tmux.capture(name, user=users)) or f"Session '{name}' shows nothing."
+        if screen or users or tmux.is_tui(name):
+            return _screen(name, wait, users)
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline and not tmux.peek(name):
             time.sleep(0.05)
@@ -948,9 +959,13 @@ def terminal_read(name: str = "main", wait: int = 2, screen: bool = False) -> st
     return output or f"Session '{name}' has printed nothing new."
 
 
+# How long terminal_read may wait: long enough for Claude Code to finish a turn.
+MAX_READ_WAIT = 300
+
 # Named keys terminal_send_keys may press. Without tmux only these few map
 # onto bytes a pty understands.
 KEY = re.compile(r"[A-Za-z0-9-]{1,12}")
+MAX_KEYS = 8
 _PTY_KEYS = {"C-c": "\x03", "C-d": "\x04", "Escape": "\x1b", "Enter": "\n", "Tab": "\t"}
 
 
@@ -968,8 +983,9 @@ def terminal_send_keys(text: str = "", name: str = "main", enter: bool = True, k
         )
     if not text and not key:
         raise TerminalError("give text to type or a key to press.")
-    if key and not KEY.fullmatch(key):
-        raise TerminalError(f"'{key}' is not a key name like C-c, Escape, Up or Tab.")
+    keys = key.split()
+    if len(keys) > MAX_KEYS or not all(KEY.fullmatch(k) for k in keys):
+        raise TerminalError(f"'{key}' is not a key name (or a few, space-separated) like C-c, Escape, Up or Tab.")
     users = False
     if tmux.AVAILABLE:
         users = _is_users(name)
@@ -979,7 +995,7 @@ def terminal_send_keys(text: str = "", name: str = "main", enter: bool = True, k
         if name not in _sessions:
             raise _unknown(name)
         session = _get(name)
-        if key and key not in _PTY_KEYS:
+        if any(k not in _PTY_KEYS for k in keys):
             raise TerminalError(f"without tmux only these keys work: {', '.join(_PTY_KEYS)}.")
 
     # The denylists still apply: if nothing is waiting for input, whatever is
@@ -995,18 +1011,19 @@ def terminal_send_keys(text: str = "", name: str = "main", enter: bool = True, k
         _require_approval_if_risky(text)
 
     if tmux.AVAILABLE:
-        if key:
-            tmux.send_key(name, key, user=users)
+        if keys:
+            tmux.send_key(name, *keys, user=users)
         if text:
             tmux.send(name, text, enter, user=users)
-        time.sleep(1.0 if users else 0.5)
-        if users:
+        if users or tmux.is_tui(name, users):
             # A full-screen program redraws rather than prints: show its screen.
-            output = "\n".join(tmux.capture(name, lines=0, user=True).splitlines()[-40:])
+            time.sleep(0.5)
+            output = _screen(name, 3, users, lines=40)
         else:
+            time.sleep(0.5)
             output = _tmux_text(tmux.take(name))
     else:
-        session.write(_PTY_KEYS.get(key, "") + text + ("\n" if enter and text else ""))
+        session.write("".join(_PTY_KEYS[k] for k in keys) + text + ("\n" if enter and text else ""))
         time.sleep(0.5)
         output = _truncate(_mark_finished(_clean(session.take())).strip())
     return output or f"Sent to '{name}'. Nothing printed back yet."
@@ -1063,6 +1080,15 @@ def _tmux_run(command: str, name: str, timeout: int | None) -> str:
     limit = _clamp_timeout(timeout)
     tmux.skip(name)  # whatever is left from before is not this command's output
     tmux.send(name, command)
+    program = _starts_tui(command)
+    if program:
+        # It never returns to the prompt: show it once it has drawn itself.
+        time.sleep(1)
+        return (
+            f"$ {command}\nStarted {program}, running full-screen in session "
+            f"'{name}'. Talk to it with terminal_send_keys; read it with "
+            f"terminal_read. Its screen now:\n{_screen(name, 10, False)}"
+        )
     raw, status = tmux.wait_for_mark(name, limit)
     output = _truncate(_clean(_drop_echo(raw)).strip())
     if status is not None:
@@ -1073,6 +1099,14 @@ def _tmux_run(command: str, name: str, timeout: int | None) -> str:
         f"{output or '(none)'}\n\nIt is still going in session '{name}' — call "
         f"terminal_read to see more, or terminal_send_keys with key 'C-c' to stop it."
     )
+
+
+def _starts_tui(command: str) -> str | None:
+    """The full-screen program a command line starts (`claude`, `cd app &&
+    claude --resume`), or None."""
+    last = re.split(r"&&|;|\|\|", command)[-1].split()
+    program = os.path.basename(last[0]) if last else ""
+    return program if program in tmux.TUIS else None
 
 
 def _tmux_list() -> str:
@@ -1231,10 +1265,11 @@ SCHEMAS = [
             "name": "terminal_read",
             "description": (
                 "Reads a session: what it has printed since the last read (to "
-                "follow a running command), or with screen what it shows right "
-                "now (for full-screen programs like Claude Code). Also reads the "
-                "user's own tmux sessions, always as a screen. An unknown name "
-                "lists every session, yours and the user's."
+                "follow a running command), or its screen. Full-screen programs "
+                "(Claude Code, editors) and the user's own tmux sessions are "
+                "always read as a screen, once it stops changing: pass a long "
+                "wait (e.g. 120) to let Claude Code finish its turn. An unknown "
+                "name lists every session, yours and the user's."
             ),
             "parameters": {
                 "type": "object",
@@ -1243,8 +1278,8 @@ SCHEMAS = [
                     "wait": {
                         "type": "integer",
                         "description": (
-                            "Seconds to wait for output (for a screen: before "
-                            "looking). Defaults to 2."
+                            f"Seconds to wait for output, or for a screen to stop "
+                            f"changing. Defaults to 2, at most {MAX_READ_WAIT}."
                         ),
                     },
                     "screen": {
@@ -1263,11 +1298,12 @@ SCHEMAS = [
             "description": (
                 "Types into a session without waiting for a command to finish: "
                 "answering a prompt, or talking to a program such as Claude Code "
-                "(type the message, Enter submits it). key presses one named key "
-                "instead or as well: C-c stops what is running, Escape, Up, Down, "
-                "Tab. Works on the user's own tmux sessions too, and returns what "
-                "the session shows afterwards. For ordinary commands use "
-                "terminal_run."
+                "(type the message, several lines are fine, Enter submits it; "
+                "read skills/claude-code/SKILL.md before driving it). key presses "
+                "named keys before the text: C-c stops a shell command, "
+                "Escape, Up, Down, Tab, Enter. "
+                "Works on the user's own tmux sessions too, and returns what the "
+                "session shows afterwards. For ordinary commands use terminal_run."
             ),
             "parameters": {
                 "type": "object",
@@ -1280,7 +1316,11 @@ SCHEMAS = [
                     },
                     "key": {
                         "type": "string",
-                        "description": "A named key to press before the text: C-c, Escape, Up, Down, Tab, Enter.",
+                        "description": (
+                            "Named keys to press before the text, space-separated and sent "
+                            "together: C-c, C-u, Escape, Up, Down, Tab, BTab (shift-tab), Enter. "
+                            "'Escape Escape' clears Claude Code's input box."
+                        ),
                     },
                 },
                 "required": [],

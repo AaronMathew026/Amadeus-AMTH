@@ -109,3 +109,25 @@ def test_clean_options():
     assert ask_tool.clean_options(["A", " a ", "B", "", "C"]) == ["A", "B", "C"]
     assert ask_tool.clean_options("x | y") == ["x", "y"]
     assert len(ask_tool.clean_options([str(n) for n in range(10)])) == ask_tool.MAX_OPTIONS
+
+
+def test_full_screen_programs_are_recognised_when_started():
+    starts = terminal_linux._starts_tui
+    assert starts("claude") == "claude"
+    assert starts("cd ~/code/wise && claude --continue") == "claude"
+    assert starts("/home/u/.local/bin/claude") == "claude"
+    assert starts("npm run build") is None and starts("echo claude") is None
+
+
+def test_send_keys_takes_a_few_named_keys_only(monkeypatch):
+    monkeypatch.setattr(terminal_linux, "ACCESS_LEVEL", AccessLevel.MEDIUM)
+    send = terminal_linux.terminal_send_keys
+    assert "not a key name" in send(key="Escape; rm -rf /", name="nope")
+    assert "not a key name" in send(key=" ".join(["Up"] * 9), name="nope")
+    assert "give text to type or a key" in send(name="nope")
+
+
+def test_claude_code_playbook_ships():
+    from amadeus_amth import skills
+    text = (skills.SEED_DIR / "claude-code" / "SKILL.md").read_text()
+    assert "name: claude-code" in text and "Escape Escape" in text

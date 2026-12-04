@@ -505,7 +505,16 @@ With tmux installed, each session is a tmux session on Amadeus's own tmux
 server (`-L amadeus`, separate from yours). `terminal_read` and
 `terminal_send_keys` also work on your own tmux sessions, so the agent can
 watch and talk to a Claude Code session you started; `terminal_run` never
-runs commands in them. It keeps running when the server
+runs commands in them.
+
+Full-screen programs (Claude Code, editors) are read as a screen rather than
+from the output log, and `terminal_read` with a long `wait` returns once the
+screen stops changing, which is how the agent waits for Claude Code to finish
+a turn. Multi-line messages go in as one bracketed paste, and `key` takes a
+few named keys at once (`Escape Escape` clears Claude Code's input). The
+`claude-code` skill (seeded into `workspace/skills`) is the agent's playbook:
+starting it, talking to it, answering its menus, interrupting it, and
+liaising with it over time with a repeating `schedule`. It keeps running when the server
 restarts, so the agent can leave a long job going and check on it later, from
 a chat or a heartbeat. You can watch it or take over with
 `tmux -L amadeus attach -t <name>`. The dashboard's Terminals card lists the
