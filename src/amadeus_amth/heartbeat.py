@@ -106,6 +106,8 @@ TRIAGE_PROMPT = (
     "- a standing order or promise (in core memory or the conversation) "
     "that no scheduled task covers;\n"
     "- a deadline or event within about a day, or news the user would want;\n"
+    "- a question you asked them that has gone unanswered for hours and "
+    "still matters;\n"
     "- the user's wellbeing (very late, very early, a hard day) suggesting a "
     "check-in.\n"
     "The user being active in the chat is not a reason to skip: background "
@@ -424,6 +426,15 @@ class Heartbeat:
         if recent:
             lines.append("Your last messages to them (never repeat these):")
             lines += [f"- [{t['day'][5:]} {t['time']}] {t['text'][:200]}" for t in recent]
+        questions = chat_log.unanswered()
+        if questions:
+            lines.append(
+                "Questions you asked them that are still unanswered (follow up "
+                "only if it still matters; never send the same question twice):"
+            )
+            for q in questions:
+                offered = f" [offered: {' / '.join(q['options'])}]" if q.get("options") else ""
+                lines.append(f"- {q['at']:%a %H:%M} ({ago(q['at'])}): {q['text'][:200]}{offered}")
         if calendar is not None:
             lines.append(f"Their calendar, today and tomorrow:\n{calendar or '(nothing on)'}")
         return lines

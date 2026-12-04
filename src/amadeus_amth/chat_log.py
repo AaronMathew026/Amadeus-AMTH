@@ -14,7 +14,7 @@ import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .clock import local_now
+from .clock import coerce, local_now
 from .tools.workspace_tool import WORKSPACE_ROOT
 
 CHAT_LOG_DIR = WORKSPACE_ROOT / "chat_logs"
@@ -148,6 +148,36 @@ def recent_proactive(limit: int = 5) -> list[dict]:
     for day in (today - timedelta(days=1), today):
         turns += [{**t, "day": day.isoformat()} for t in read_log(day=day) if t["proactive"]]
     return turns[-limit:]
+
+
+# Questions the user hasn't answered, for the heartbeat: old enough that a
+# reply was due, recent enough to still matter, and only a few.
+UNANSWERED_MIN_AGE = timedelta(minutes=30)
+UNANSWERED_MAX_AGE = timedelta(hours=48)
+UNANSWERED_LIMIT = 3
+
+
+def unanswered(now: datetime | None = None) -> list[dict]:
+    """Questions the agent put to the user that have had no reply: messages
+    it sent first with a "?" in them, and replies that offered buttons, sent
+    after the user's last message. Only those UNANSWERED_MIN_AGE to
+    UNANSWERED_MAX_AGE old; the latest UNANSWERED_LIMIT, oldest first, each
+    with its "day" and "at" (a datetime). An ordinary reply ending in a
+    question ("anything else?") doesn't count."""
+    now = now or local_now()
+    turns = []
+    for back in (2, 1, 0):
+        day = now.date() - timedelta(days=back)
+        turns += [{**t, "day": day.isoformat()} for t in read_log(day=day)]
+    last_user = max((i for i, t in enumerate(turns) if t["role"] == "user"), default=-1)
+    found = []
+    for turn in turns[last_user + 1:]:
+        if not ((turn["proactive"] and "?" in turn["text"]) or turn.get("options")):
+            continue
+        at = coerce(datetime.fromisoformat(f"{turn['day']}T{turn['time']}"))
+        if UNANSWERED_MIN_AGE <= now - at <= UNANSWERED_MAX_AGE:
+            found.append({**turn, "at": at})
+    return found[-UNANSWERED_LIMIT:]
 
 
 def list_days() -> list[str]:

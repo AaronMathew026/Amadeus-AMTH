@@ -218,8 +218,9 @@ While the server runs, `heartbeat.py` can wake the agent every
 `HEARTBEAT_MINUTES` (default 60) with the housekeeping prompt and some
 context: the time, how long the user has been quiet, when it last reached
 out, the text of its last few unprompted messages (so it doesn't repeat
-itself), what the last full beat did, any scheduled tasks due, and (when gog
-is set up) the calendar for today and tomorrow. The agent decides for itself whether to
+itself), questions it asked them that are still unanswered (30 minutes to
+48 hours old), what the last full beat did, any scheduled tasks due, and
+(when gog is set up) the calendar for today and tomorrow. The agent decides for itself whether to
 tidy up, file something in memory, or message the user.
 
 Most beats have nothing to do, so a beat is cheap until it isn't:
