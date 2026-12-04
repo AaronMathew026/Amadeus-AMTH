@@ -70,7 +70,7 @@ ROUTINE_GRACE = timedelta(hours=3)
 TRIAGE = (os.getenv("BEAT_TRIAGE") or "1").strip().lower() not in ("0", "false", "no", "off")
 # However quiet things look, a full beat runs at least this often, so
 # housekeeping still happens.
-TRIAGE_STALE = timedelta(hours=6)
+TRIAGE_STALE = timedelta(hours=3)
 # How much of a beat's log line is handed to the next beat.
 NOTE_CHARS = 600
 # How long to wait before retrying a due task after the model was unreachable.
@@ -90,15 +90,45 @@ ROUTINE_PROMPT = (
 ROUTINE_SKIP = "SKIP"
 
 TRIAGE_PROMPT = (
-    "You decide whether this heartbeat needs a full run of the assistant (with "
-    "tools) or can be skipped. Full runs cost time and money, and most beats "
-    "should be skipped. Act only when something specific needs doing or "
-    "checking now: a deadline or event within about a day that the user may "
-    "need reminding of, something the assistant promised to do or check, a job "
-    "it left running, or news the user would clearly want now. Don't act just "
-    "to tidy up, say hello, or repeat something already sent. If the last full "
-    "run was more than {stale} hours ago, act anyway so housekeeping happens.\n"
+    "You decide whether this heartbeat runs the assistant in full (with tools) "
+    "or is skipped. The assistant is meant to be proactive: it works for the "
+    "user between conversations, not only when spoken to. Run it whenever "
+    "there is something it could move forward or check now:\n"
+    "- open work with a next step it can take itself (a project, task or "
+    "\"next\" in core memory: research, a draft, a plan, prep for something "
+    "in the coming days, verifying something it or another agent built);\n"
+    "- a job, terminal or coding session it started that may have moved on;\n"
+    "- a standing order or promise (in core memory or the conversation) "
+    "that no scheduled task covers;\n"
+    "- a deadline or event within about a day, or news the user would want;\n"
+    "- the user's wellbeing (very late, very early, a hard day) suggesting a "
+    "check-in.\n"
+    "The user being active in the chat is not a reason to skip: background "
+    "work doesn't need to message them. Skip only when nothing above applies, "
+    "or the last heartbeat's note shows it already covered the same ground "
+    "and nothing has changed since. If the last full run was more than "
+    "{stale} hours ago, run anyway.\n"
     'Return JSON: {{"act": true or false, "reason": "a few words"}}.'
+)
+
+# Closes every beat's prompt, after the housekeeping prompt (which the panel
+# or .env may replace): whatever that says about chores, a beat is for moving
+# the user's work forward.
+BEAT_DIRECTIVE = (
+    "Use this beat to get something done for them:\n"
+    "1. Pick the one or two most valuable things you can move forward right "
+    "now and do them with your tools: the next step on an open loop in core "
+    "memory, a check on a session or job you started, preparation for "
+    "what's coming in the next few days (research, a draft, a plan, "
+    "materials), or a fix for something you noticed. Save what you make in "
+    "the workspace.\n"
+    "2. Every standing order or promise in core memory or the conversation "
+    "needs a scheduled task behind it: book any that are missing with "
+    "schedule.\n"
+    "3. Message them (send_message) only for something they'd want now: work "
+    "you finished, something that matters, a deadline, their wellbeing.\n"
+    "4. Reply with your log line: what you did, and the next step you'd take. "
+    "It is handed to your next heartbeat."
 )
 
 TRIAGE_FORMAT = {
@@ -362,6 +392,13 @@ class Heartbeat:
                 # A persistent fault retries once a minute, not in a tight loop.
                 await asyncio.sleep(60)
 
+    def prompt_section(self) -> str:
+        """What the last full heartbeat did, for the system prompt: a chat
+        can then build on the agent's own background work."""
+        if not (self.last_full_reply and self.last_full_beat):
+            return ""
+        return f"Your last heartbeat ({self.last_full_beat:%a %H:%M}), working on your own, did: {self.last_full_reply}"
+
     def _context_lines(self) -> list[str]:
         now = local_now()
         lines = [
@@ -397,7 +434,7 @@ class Heartbeat:
             )
         if reason:
             lines.append(f"You asked to be woken for this: {reason}")
-        return "\n".join(lines) + "\n\n" + agent.housekeeping_prompt
+        return "\n".join(lines) + "\n\n" + agent.housekeeping_prompt + "\n\n" + BEAT_DIRECTIVE
 
     async def _triage(self, agent) -> tuple[bool, str]:
         """The cheap pre-check: (act, reason). Fails open: if the model can't

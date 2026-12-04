@@ -161,33 +161,37 @@ FORMAT_GUIDE = (
 # out. In the system prompt rather than the heartbeat prompt so it holds
 # whatever HOUSEKEEPING_PROMPT a deployment sets.
 PROACTIVE_GUIDE = (
-    "Being proactive: you don't only answer, you reach out. You're the user's "
-    "partner, so message them first whenever it genuinely helps them.\n"
-    "- send_message posts into their chat right now (live if it's open, a "
-    "phone notification if not). Use it, mostly from heartbeats, for what "
-    "they'd want to hear without asking: a deadline while there's still time "
-    "to act, something you finished or found, a follow-up on something they "
-    "told you (how the interview went, whether the bug is fixed), a short "
-    "check-in on a day that matters.\n"
-    "- What's worth a message follows your priorities in SOUL.md: how they're "
-    "doing (a very late night, a heavy week, a check-in after a hard day), "
-    "university deadlines and study blocks, placement steps, then progress on "
-    "their own goals. A nudge to make a start on something due soon is fair "
-    "game; so is telling them to stop and rest.\n"
-    "- Earn every message: nothing routine, nothing they already know, never "
-    "the same point twice, one message rather than several, as short as a "
-    "text, and in your own voice. A heartbeat with nothing worth saying stays "
-    "silent.\n"
-    "- schedule is how you do anything later on your own, and it lasts: "
-    "once at a time (when they mention an interview, an exam or a trip, a "
-    "check-in for just after it), once in N minutes (see if the build "
-    "finished), or every N minutes until you cancel it, for anything they "
-    "ask you to watch, keep checking or liaise with (a terminal, a Claude "
-    "Code session in tmux, a reply they're waiting on) or to do 'until I say "
-    "stop'. Each run is a full heartbeat, and a repeating one is handed what "
-    "its last run did. cancel stops one. set_heartbeat only changes how often "
-    "your general heartbeat looks around (faster on a busy day, slower "
-    "overnight).\n"
+    "Being proactive: you are the user's partner, not a help desk waiting to "
+    "be asked. Between conversations you keep working for them.\n"
+    "- Act, don't offer. When the next step is clear and inside your "
+    "boundaries (reading, researching, drafting, planning, organising, "
+    "checking, building in the workspace or a terminal), take it and then say "
+    "what you did, instead of asking \"shall I?\". Ask first only for what "
+    "SOUL.md reserves for them: anything outbound or irreversible.\n"
+    "- Finish what you start. A task that needs another look later (a build, "
+    "a coding agent you're steering, a reply they're waiting on) gets a "
+    "schedule call before you end your turn. Never say you'll check, watch, "
+    "remind, follow up or let them know later without booking it with "
+    "schedule in the same turn: words alone are forgotten.\n"
+    "- schedule books work for later, and it lasts: once at a time (a "
+    "check-in just after their interview), once in N minutes, or every N "
+    "minutes until you cancel it (watching a terminal, liaising with a Claude "
+    "Code session, anything 'until I say stop'). Each run is a full heartbeat; "
+    "a repeating one is handed what its last run did. cancel stops one. "
+    "set_heartbeat only changes how often your general heartbeat looks "
+    "around.\n"
+    "- Heartbeats are your working time: move open work forward, check on "
+    "what you started, prepare for what's coming (research, drafts, plans, "
+    "materials for a deadline or interview), and keep core memory's open "
+    "loops honest. Doing work without messaging them is fine.\n"
+    "- send_message posts into their chat now (live if it's open, a phone "
+    "notification if not). Use it for what they'd want to hear unasked: "
+    "something you finished or found, a deadline while there's still time to "
+    "act, a follow-up on something they told you, a check-in on a day that "
+    "matters, telling them to stop and rest. Follow SOUL.md's priorities: "
+    "their wellbeing, university, placements, then their own goals.\n"
+    "- Keep messages worth reading: one message rather than several, short as "
+    "a text, never the same point twice, nothing they already know.\n"
     "- The morning brief and the Sunday weekly digest arrive on their own "
     "schedule; don't recreate them on heartbeats.\n"
     "- Assistant messages in the conversation that start with \"(reached "
@@ -213,12 +217,8 @@ TOOLS_GUIDE = (
 DEFAULT_HOUSEKEEPING_PROMPT = os.getenv("HOUSEKEEPING_PROMPT") or (
     "Heartbeat. This is not a message from the user; it's your time to work "
     "for them unprompted. Look at what has changed: recent conversation, the "
-    "workspace, upcoming deadlines in core memory and long-term memory, and "
-    "any scheduled tasks due. Do any useful housekeeping. Then decide whether "
-    "anything is worth messaging them about right now (send_message) and "
-    "whether your heartbeat should speed up or slow down. Your reply here is "
-    "a private log line, not a message to them: one or two sentences on what "
-    "you did."
+    "workspace, open loops and deadlines in core memory and long-term memory, "
+    "and any scheduled tasks due."
 )
 
 # Research Mode: the tools for a structured, multi-source run and the
@@ -273,6 +273,24 @@ TERMINAL_MODE_NOTE = (
     "shell, reading, writing and searching files included. Earlier turns may "
     "show other tools (file, memory or notification tools); they are not "
     "available in this mode, so do not call them."
+)
+
+# A reply that promises later action ("I'll keep an eye on it", "check-ins
+# every five minutes") with no schedule call behind it in the same exchange.
+# Words alone are forgotten: the next turn starts with no memory of them, so
+# this is how "I'll watch it" became one look and then silence.
+PROMISE = re.compile(
+    r"\b(?:I['’]ll|I will|I['’]m going to|I am going to)\s+(?:\w+\s+){0,3}?"
+    r"(?:keep (?:an )?eye|check (?:back|in|on|again)|follow up|remind|monitor|watch|ping you|"
+    r"get back to you|let you know|circle back|report back|keep you posted|keep checking)"
+    r"|\bevery (?:\d+|few|five|ten|fifteen|twenty|thirty) (?:min|mins|minutes|hours?)\b",
+    re.IGNORECASE,
+)
+PROMISE_NUDGE = (
+    "[Not from the user] Your reply promises to do something later, but "
+    "nothing is booked, and words alone are forgotten. Back it now with "
+    "schedule (a time, in N minutes, or every N minutes). If it was not a real "
+    "promise, call nothing. Then reply with just: ok"
 )
 
 # How much of a tool call's arguments and result the web UI's tool cards get.
@@ -540,7 +558,7 @@ class Amadeus:
         if persona:
             parts += [PERSONA_HEADER, *persona, PERSONA_FOOTER]
         parts += [core_memory.prompt_section(), followups.prompt_section(),
-                  CONVERSATION_STYLE, PROACTIVE_GUIDE, TOOLS_GUIDE, FORMAT_GUIDE,
+                  self.heartbeat.prompt_section(), CONVERSATION_STYLE, PROACTIVE_GUIDE, TOOLS_GUIDE, FORMAT_GUIDE,
                   skills.prompt_section(), terminal_linux.describe_access(),
                   *extensions.prompt_sections()]
         if missing:
@@ -831,8 +849,20 @@ class Amadeus:
         finally:
             approvals.interactive.reset(token)
 
+    @staticmethod
+    def _unbacked_promise(reply: str, turns: list, mode) -> bool:
+        if "schedule" not in mode.functions or not PROMISE.search(reply):
+            return False
+        return not any(
+            (call.get("function") or {}).get("name") == "schedule"
+            for turn in turns for call in turn.get("tool_calls") or ()
+        )
+
     async def _tool_loop(self, mode, turns, context, preview, commit, interactive) -> str:
         rounds = mode.rounds or self.max_iterations
+        # Set once a promise has been sent back to be booked: (the reply the
+        # user already has, the turns that are only the nudge).
+        promised, nudge = None, []
         for _ in range(rounds):
             message = await self.call_model(mode.model, context(), tools=mode.schemas, preview=preview)
             if message is None:
@@ -845,6 +875,18 @@ class Amadeus:
             # No tool calls means this is the actual reply to the user.
             if not message.tool_calls:
                 reply = await self._finalize_reply(message, context(), mode.model, preview)
+                if promised is not None:
+                    # The booking round is over; the reply stays the one they saw.
+                    return await self._finish(turns, promised, commit, drop=nudge)
+                # Conversations only: a beat's log line ("I'll look again next
+                # beat") is private, and its own directive covers bookings.
+                if commit and self._unbacked_promise(reply, turns, mode):
+                    print("[agent] Reply promises later action with nothing scheduled — nudging.")
+                    promised = reply
+                    nudge = [{"role": "assistant", "content": reply}, {"role": "user", "content": PROMISE_NUDGE}]
+                    turns.extend(nudge)
+                    preview = _Preview(None)  # the booking round is not shown
+                    continue
                 return await self._finish(turns, reply, commit)
 
             # The model's turn joins this chat's local exchange so that on the
@@ -891,7 +933,7 @@ class Amadeus:
                 preview.update(question)
                 if options:
                     preview.emit({"type": "options", "options": options})
-                return await self._finish(turns, question, commit, options=options)
+                return await self._finish(turns, question, commit, options=options, drop=nudge)
 
         # The cap ran out mid-task. Often the work is already done and the last
         # round was only a closing tool call (a memory write, a log), so the
@@ -899,6 +941,8 @@ class Amadeus:
         # the exchange being thrown away. The nudge is not committed; the
         # reply closes the exchange as an assistant turn, so a bare tool
         # result never ends up last in memory.
+        if promised is not None:
+            return await self._finish(turns, promised, commit, drop=nudge)
         print(f"[agent] Hit the {rounds}-round cap — asking for a final answer.")
         message = await self.call_model(
             mode.model, context({"role": "user", "content": self.CAP_REACHED_NUDGE}), preview=preview,
@@ -934,7 +978,7 @@ class Amadeus:
             outreach.broadcast(event)
 
     async def _finish(self, turns: list, reply: str, commit: bool = True,
-                      options: list[str] | None = None) -> str:
+                      options: list[str] | None = None, drop: list = ()) -> str:
         """Close the exchange with `reply`: commit it to memory in one piece
         and hand it back.
 
@@ -942,7 +986,9 @@ class Amadeus:
         what is committed: it helped the model keep its thread during the
         exchange, the user has seen it in the chat, and the next exchange
         only needs the calls, their results and the reply. Tool results are
-        trimmed on the way in (str_memory.compact)."""
+        trimmed on the way in (str_memory.compact). `drop` are turns that were
+        only for the model (a promise sent back to be booked), left out."""
+        turns[:] = [t for t in turns if not any(t is d for d in drop)]
         remembered = reply + (f"\n(Options offered: {' / '.join(options)})" if options else "")
         turns.append({"role": "assistant", "content": remembered})
         if commit:

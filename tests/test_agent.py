@@ -292,3 +292,46 @@ def test_the_system_prompt_is_reread_for_every_chat(make_agent, workspace):
     asyncio.run(bot.chat("and now?"))
     assert "Exam on Friday." in bot.client.sent[1][0]["content"]
     assert "Exam on Friday." in bot.str_mem.memory[0]["content"]
+
+
+# ---- proactivity ----
+
+def test_a_promise_with_nothing_booked_is_sent_back_to_be_scheduled(make_agent):
+    promise = "Building now. I'll keep an eye on it and let you know when it's done."
+    bot = make_agent(promise, [tool_call("schedule", task="Check the build", in_minutes=10)], "ok")
+    reply = asyncio.run(bot.chat("kick off the build"))
+    assert reply == promise  # the reply the user saw stands
+    assert [i["what"] for i in followups.open_items()] == ["Check the build"]
+    assert "nothing is booked" in bot.client.sent[1][-1]["content"]
+    memory = [m.get("content") or "" for m in committed(bot)]
+    assert not any("nothing is booked" in m for m in memory)  # the nudge isn't kept
+    assert memory[-1] == promise and memory.count(promise) == 1
+
+
+def test_no_nudge_for_a_booked_promise_a_plain_reply_or_a_beat(make_agent, monkeypatch):
+    bot = make_agent([tool_call("schedule", task="Check the build", in_minutes=10)], "I'll check back in ten.")
+    asyncio.run(bot.chat("kick off the build"))
+    assert len(bot.client.sent) == 2  # booked in the same exchange: no nudge
+    bot = make_agent("The build passed.")
+    asyncio.run(bot.chat("did it pass?"))
+    assert len(bot.client.sent) == 1
+    bot = make_agent("Checked mail. I'll look again next beat.")
+    asyncio.run(bot.chat("beat", commit=False))
+    assert len(bot.client.sent) == 1  # beats book through their own directive
+
+
+def test_every_beat_is_told_to_get_something_done(make_agent, monkeypatch):
+    monkeypatch.setattr(heartbeat_module, "quiet_now", lambda *a: False)
+    monkeypatch.setattr(heartbeat_module, "TRIAGE", False)
+    bot = make_agent("Drafted the STAR answers in shared/star.md; next, Matillion prep.")
+    asyncio.run(bot.heartbeat.beat(bot))
+    prompt = bot.client.sent[0][-1]["content"]
+    assert heartbeat_module.BEAT_DIRECTIVE.splitlines()[0] in prompt
+    # A chat afterwards knows what the beat did.
+    assert "Drafted the STAR answers" in bot.build_system_prompt()
+
+
+def test_triage_is_biased_to_act():
+    prompt = heartbeat_module.TRIAGE_PROMPT
+    assert "most beats should be skipped" not in prompt
+    assert "not a reason to skip" in prompt and "open work" in prompt

@@ -45,7 +45,10 @@ CONSOLIDATE_PROMPT = (
     "stress, mood), university deadlines, exams and coursework, placement "
     "steps, and goals or promises they've set themselves. Fold in "
     "what the conversation changed. Drop what is finished, past or stale. "
-    "Group it under short headings. If nothing changed, return it as it was.\n"
+    "Group it under short headings, one of them \"Open loops\": work in "
+    "progress with the next concrete step on each (yours or theirs), promises "
+    "you made, and standing orders the user gave you, so your heartbeats know "
+    "what to move forward. If nothing changed, return it as it was.\n"
     '- "facts": new durable facts for long-term memory, each one '
     "self-contained sentence that makes sense on its own, dated if "
     "time-bound. Only things worth knowing weeks from now; an empty list is "
