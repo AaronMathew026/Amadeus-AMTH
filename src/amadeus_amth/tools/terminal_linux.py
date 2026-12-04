@@ -31,7 +31,6 @@ is the seatbelt, not the roll cage.
 
 import atexit
 import enum
-import functools
 import os
 import re
 import shlex
@@ -45,6 +44,7 @@ from pathlib import Path
 
 from .. import approvals
 from . import tmux
+from ._errors import tool_errors
 from .workspace_tool import PROJECT_ROOT, WORKSPACE_ROOT
 
 
@@ -331,21 +331,7 @@ class TerminalError(Exception):
     the model as an ordinary "Error: ..." string, like every other refusal."""
 
 
-def _tool(fn):
-    """Same contract as workspace_tool._tool: the model always gets a string
-    back, and an unexpected failure is reported rather than unwinding into the
-    tool-call loop."""
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except (TerminalError, tmux.TmuxError) as e:
-            return f"Error: {e}"
-        except OSError as e:
-            return f"Error: {fn.__name__} failed: {e}"
-
-    return wrapper
+_tool = tool_errors(own=(TerminalError, tmux.TmuxError), failed=(OSError,))
 
 
 def _deny(command: str, rules) -> str | None:

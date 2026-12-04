@@ -11,23 +11,13 @@ it used to have skipped quiet hours and the chat log, so it is no longer
 offered (send_ntfy survives only as an alias for old playbooks, routed here).
 """
 
-import functools
 
 from .. import outreach
 from ..clock import QUIET_HOURS, quiet_label, quiet_now
+from ._errors import tool_errors
 
 
-def _tool(fn):
-    """Same contract as the other tool modules: always a string back."""
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except Exception as e:
-            return f"Error: {fn.__name__} failed: {e}"
-
-    return wrapper
+_tool = tool_errors(failed=(Exception,))
 
 
 @_tool

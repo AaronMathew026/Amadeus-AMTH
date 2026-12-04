@@ -29,7 +29,6 @@ data, so its built-in effects can only be resumed, not chosen).
 """
 
 import colorsys
-import functools
 import json
 import os
 import threading
@@ -39,6 +38,7 @@ from datetime import datetime
 import requests
 
 from ..state import load_json, save_json
+from ._errors import tool_errors
 from .workspace_tool import WORKSPACE_ROOT
 
 # Device categories Tuya files lights under: bulbs, strips, ceiling lights,
@@ -96,17 +96,10 @@ class LightsError(Exception):
     """Reported to the model as an ordinary "Error: ..." string."""
 
 
-def _tool(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except LightsError as e:
-            return f"Error: {e}"
-        except requests.RequestException as e:
-            return f"Error: {fn.__name__} could not reach the Tuya cloud: {e}"
-
-    return wrapper
+_tool = tool_errors(
+    own=(LightsError,),
+    special=((requests.RequestException, lambda name, e: f"Error: {name} could not reach the Tuya cloud: {e}"),),
+)
 
 
 # ---- the cloud connection ----

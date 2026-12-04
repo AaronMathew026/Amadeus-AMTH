@@ -11,11 +11,12 @@ to the model as it is. It reads that fine, and nothing here breaks if gog
 renames a JSON field.
 """
 
-import functools
 import os
 import shutil
 import subprocess
 from pathlib import Path
+
+from ._errors import tool_errors
 
 # GOG_BIN for an unusual install; otherwise PATH, then uv/pipx's usual spot.
 GOG = os.getenv("GOG_BIN") or shutil.which("gog") or str(Path.home() / ".local" / "bin" / "gog")
@@ -28,19 +29,13 @@ class CalendarError(Exception):
     """Reported to the model as an ordinary "Error: ..." string."""
 
 
-def _tool(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except CalendarError as e:
-            return f"Error: {e}"
-        except FileNotFoundError:
-            return f"Error: gog is not installed (looked for {GOG}); set GOG_BIN in .env."
-        except subprocess.TimeoutExpired:
-            return f"Error: gog took longer than {_TIMEOUT}s and was stopped."
-
-    return wrapper
+_tool = tool_errors(
+    own=(CalendarError,),
+    special=(
+        (FileNotFoundError, lambda name, e: f"Error: gog is not installed (looked for {GOG}); set GOG_BIN in .env."),
+        (subprocess.TimeoutExpired, lambda name, e: f"Error: gog took longer than {_TIMEOUT}s and was stopped."),
+    ),
+)
 
 
 @_tool

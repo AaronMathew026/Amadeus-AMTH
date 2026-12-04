@@ -1,12 +1,13 @@
 """Workspace tools — let the model read, write and organise files on disk."""
 
-import functools
 import os
 import re
 import shutil
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+from ._errors import tool_errors
 
 # Anchored to this file, not the cwd, so the paths are the same no matter where
 # the process was launched from — same approach as memory/semantic_memory.py.
@@ -30,23 +31,13 @@ class WorkspaceError(Exception):
     the model as an ordinary "Error: ..." string, like every other refusal."""
 
 
-def _tool(fn):
-    """Turn the exceptions a filesystem call can raise into the error strings
-    these tools already return, so a refused path, a permission problem or a
-    binary file never unwinds into the tool-call loop."""
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except WorkspaceError as e:
-            return f"Error: {e}"
-        except UnicodeDecodeError:
-            return f"Error: {fn.__name__} failed: not UTF-8 text (binary file?)."
-        except OSError as e:
-            return f"Error: {fn.__name__} failed: {e}"
-
-    return wrapper
+# A refused path, a permission problem or a binary file never unwinds into
+# the tool-call loop.
+_tool = tool_errors(
+    own=(WorkspaceError,),
+    failed=(OSError,),
+    special=((UnicodeDecodeError, lambda name, e: f"Error: {name} failed: not UTF-8 text (binary file?)."),),
+)
 
 
 def _exists(p: Path) -> bool:

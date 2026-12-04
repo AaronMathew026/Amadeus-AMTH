@@ -12,11 +12,12 @@ and no timer support. Anything that needs to happen later is the heartbeat's
 or a cron's job, not this module's.
 """
 
-import functools
 import json
 import os
 import urllib.error
 import urllib.request
+
+from ._errors import tool_errors
 
 # The user's phone-ping channel. The URL is a credential — anyone who knows it can ping the phone — so it
 # lives in .env as TOPIC_URL, read at call time. Never hardcode it here.
@@ -40,22 +41,11 @@ class NtfyError(Exception):
     "Error: ..." string, like every other refusal."""
 
 
-def _tool(fn):
-    """Turn network failures into error strings instead of unwinding into the
-    tool-call loop — same contract as workspace_tool._tool."""
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except NtfyError as e:
-            return f"Error: {e}"
-        except urllib.error.HTTPError as e:
-            return f"Error: {fn.__name__} failed: ntfy.sh returned HTTP {e.code}."
-        except (urllib.error.URLError, OSError) as e:
-            return f"Error: {fn.__name__} failed: {e}"
-
-    return wrapper
+_tool = tool_errors(
+    own=(NtfyError,),
+    failed=(urllib.error.URLError, OSError),
+    special=((urllib.error.HTTPError, lambda name, e: f"Error: {name} failed: ntfy.sh returned HTTP {e.code}."),),
+)
 
 
 @_tool

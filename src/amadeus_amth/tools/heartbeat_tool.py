@@ -13,27 +13,16 @@ apply the change: it becomes a request that the user is messaged about and
 can apply or dismiss in Settings.
 """
 
-import functools
 from datetime import timedelta
 
 from .. import followups
 from ..clock import local_now, stamp
 from ..heartbeat import AGENT_MIN_INTERVAL, MAX_INTERVAL, Heartbeat
+from ._errors import tool_errors
 
 
-def _tool(fn):
-    """Same contract as the other tool modules: always a string back."""
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except ValueError as e:
-            return f"Error: {e}"
-        except Exception as e:
-            return f"Error: {fn.__name__} failed: {e}"
-
-    return wrapper
+# ValueError carries a message written for the model ("say when: ...").
+_tool = tool_errors(own=(ValueError,), failed=(Exception,))
 
 
 @_tool

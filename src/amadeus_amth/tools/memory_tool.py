@@ -11,24 +11,12 @@ LongTermMemory instance rather than module-level functions, so FUNCTIONS is
 built by build_functions(lt_mem) instead of being a module constant.
 """
 
-import functools
 
 from ..memory.lt_memory import LongTermMemory, format_memories
+from ._errors import tool_errors
 
 
-def _tool(fn):
-    """Same contract as workspace_tool._tool: the model always gets a string
-    back, and an unexpected failure is reported rather than unwinding into the
-    tool-call loop."""
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except Exception as e:
-            return f"Error: {fn.__name__} failed: {e}"
-
-    return wrapper
+_tool = tool_errors(failed=(Exception,))
 
 
 def build_functions(lt_mem: LongTermMemory) -> dict:

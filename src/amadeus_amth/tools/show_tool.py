@@ -7,27 +7,17 @@ viewer: one tab per file, rendered by type (images, GIFs, video, audio, PDF,
 markdown, LaTeX, text and code).
 """
 
-import functools
 import re
 
 from .. import viewer
+from ._errors import tool_errors
 
 # "<SHOW_MARK> [<id>]" in a tool result means "open the viewer on this show".
 SHOW_MARK = "SHOWING_IN_VIEWER"
 SHOW_ID = re.compile(rf"{SHOW_MARK} \[([0-9a-f]+)\]")
 
 
-def _tool(fn):
-    """Same contract as the other tool modules: always a string back."""
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except Exception as e:
-            return f"Error: {fn.__name__} failed: {e}"
-
-    return wrapper
+_tool = tool_errors(failed=(Exception,))
 
 
 @_tool

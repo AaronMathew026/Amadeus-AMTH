@@ -16,7 +16,6 @@ Hardening, because a failed search mid-research wastes a whole tool round:
     certificate won't match a bare IP.
 """
 
-import functools
 import os
 import socket
 import subprocess
@@ -25,6 +24,8 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
+
+from ._errors import tool_errors
 
 SEARXNG_URL = (os.getenv("SEARXNG_URL") or "").rstrip("/")
 
@@ -42,17 +43,10 @@ class WebError(Exception):
     """Reported to the model as an ordinary "Error: ..." string."""
 
 
-def _tool(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except WebError as e:
-            return f"Error: {e}"
-        except requests.RequestException as e:
-            return f"Error: {fn.__name__} failed after {RETRIES} attempts: {e}"
-
-    return wrapper
+_tool = tool_errors(
+    own=(WebError,),
+    special=((requests.RequestException, lambda name, e: f"Error: {name} failed after {RETRIES} attempts: {e}"),),
+)
 
 
 def _tailscale_ip(host: str) -> str | None:
