@@ -287,7 +287,9 @@ Four layers:
 * **Core** (`memory/core_memory.py`) — `workspace/CORE_MEMORY.md`, a short
   note pinned into every system prompt: who the user is right now, what
   they're working towards, upcoming deadlines. The agent edits it with its
-  file tools; consolidation rewrites it.
+  file tools; consolidation rewrites it. A rewrite by consolidation or the
+  dashboard keeps the version before it: the last ten in
+  `workspace/state/core_memory_history/`, the latest as `CORE_MEMORY.md.bak`.
 * **Long-term** (`memory/lt_memory.py`) — durable facts in ChromaDB,
   embedded with `bge-m3` (through `OLLAMA_HOST`, like the chat model).
   Relevant memories (with their dates) are sent with every message but not

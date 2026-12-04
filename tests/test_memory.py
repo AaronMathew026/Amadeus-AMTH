@@ -126,3 +126,26 @@ def test_long_term_memory_dedup_edit_forget(tmp_path):
     assert "Forgotten" in tools["forget_memory"](first[:8])
     assert store.count() == 1
     assert tools["forget_memory"]("nope").startswith("Error")
+
+
+# ---- core memory versions ----
+
+def test_core_memory_keeps_its_last_ten_versions(workspace):
+    from amadeus_amth.memory import core_memory
+
+    for n in range(13):
+        core_memory.write(f"version {n}")
+    kept = [p.read_text(encoding="utf-8").strip() for p in core_memory.history()]
+    # The current text is in CORE_MEMORY.md; the ten before it are kept, oldest first.
+    assert kept == [f"version {n}" for n in range(2, 12)]
+    assert core_memory.read() == "version 12"
+    assert core_memory.CORE_MEMORY_PATH.with_suffix(".md.bak").read_text(encoding="utf-8").strip() == "version 11"
+
+
+def test_an_unchanged_rewrite_adds_no_version(workspace):
+    from amadeus_amth.memory import core_memory
+
+    core_memory.write("same")
+    core_memory.write("same")
+    core_memory.write("same")
+    assert [p.read_text(encoding="utf-8").strip() for p in core_memory.history()] == ["same"]
