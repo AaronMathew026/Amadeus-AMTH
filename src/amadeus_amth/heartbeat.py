@@ -47,6 +47,7 @@ from datetime import date, datetime, timedelta
 from . import chat_log, feedback, followups, outreach
 from .clock import ago, coerce, local_now, quiet_label, quiet_now
 from .memory import core_memory, sleep_time
+from .promises import PROMISE
 from .state import load_json, save_json
 from .structured import parse_json
 from .tools import calendar_tool
@@ -143,6 +144,16 @@ BEAT_DIRECTIVE = (
 # than sending the same note twice. A context variable, not a flag on the
 # Heartbeat: a user's chat running alongside a beat still gets it.
 _unprompted = contextvars.ContextVar("unprompted", default=False)
+
+# Sent once, at most, after a beat or routine whose messages to the user
+# promise later action with nothing booked behind it. The chat loop does the
+# same for replies (agent.PROMISE_NUDGE); a beat's messages are its replies.
+PROMISE_CHECK = (
+    "[Not from the user] Just now you told them: {quotes}. Nothing is booked "
+    "behind it, and words alone are forgotten. Back it now with schedule (a "
+    "time, in N minutes, or every N minutes). If it was not a real promise, "
+    "call nothing. Then reply with just: ok"
+)
 
 TRIAGE_FORMAT = {
     "type": "object",
@@ -549,6 +560,7 @@ class Heartbeat:
         sent = []
         token = outreach.collecting.set(sent)
         unprompted = _unprompted.set(True)
+        booked_before = {i["id"] for i in followups.open_items()}
         try:
             # Always the full agent, whatever the panel's chat mode: a beat
             # needs memory, messaging and its own pacing tools. No memory
@@ -560,11 +572,25 @@ class Heartbeat:
                     print("Heartbeat: routine skipped, already sent today")
                 else:
                     await asyncio.to_thread(outreach.post, reply, push=True)
+            await self._back_promises(agent, sent, booked_before)
         finally:
             _unprompted.reset(unprompted)
             outreach.collecting.reset(token)
         await agent.remember_sent(sent)
         return reply
+
+    @staticmethod
+    async def _back_promises(agent, sent: list, booked_before: set):
+        """One nudge, at most, when a message this run sent promises later
+        action and the run booked nothing. A message held back (quiet hours)
+        was never sent, so it promised nothing. The nudge's own reply is
+        discarded: the beat's log line stays the beat's."""
+        promised = [text for _, text in sent if PROMISE.search(text)]
+        if not promised or {i["id"] for i in followups.open_items()} - booked_before:
+            return
+        print("Heartbeat: a sent message promises later action with nothing booked — nudging.")
+        quotes = "; ".join(f"«{text[:300]}»" for text in promised)
+        await agent.chat(PROMISE_CHECK.format(quotes=quotes), mode="full", commit=False, recall=False)
 
     async def run_routine(self, agent, routine: Routine):
         # Marked before it runs: a routine that fails is reported, not retried

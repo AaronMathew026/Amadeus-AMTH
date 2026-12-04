@@ -214,6 +214,11 @@ a repeating one is rebooked and handed that log line on its next run, since
 beats don't keep their own conversation. `cancel` stops one; the dashboard
 lists them and can drop one.
 
+Words alone are forgotten, so a promise of later action ("I'll check back on
+it", "every ten minutes") has to be booked. A chat reply that makes one with
+no `schedule` call behind it is sent back once to be booked; so is a message
+a beat or routine sent the user, if that run booked nothing.
+
 ## Heartbeat
 
 While the server runs, `heartbeat.py` can wake the agent every
