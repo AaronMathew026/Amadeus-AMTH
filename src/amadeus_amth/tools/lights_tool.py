@@ -38,6 +38,7 @@ from datetime import datetime
 
 import requests
 
+from ..state import load_json, save_json
 from .workspace_tool import WORKSPACE_ROOT
 
 # Device categories Tuya files lights under: bulbs, strips, ceiling lights,
@@ -628,18 +629,11 @@ _anim_lock = threading.Lock()
 
 
 def _load_animations() -> dict:
-    try:
-        data = json.loads(ANIMATIONS_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return load_json(ANIMATIONS_PATH, {})
 
 
 def _save_animations(animations: dict):
-    ANIMATIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ANIMATIONS_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(animations, indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(ANIMATIONS_PATH)
+    save_json(ANIMATIONS_PATH, animations, sort_keys=True)
 
 
 def _shadow(device_id: str) -> dict:

@@ -6,13 +6,13 @@ same in every browser that opens the chat. Only http(s) links are kept: a
 `javascript:` URL in the sidebar would run in the chat's own page.
 """
 
-import json
 import re
 import threading
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field, field_validator
 
+from .state import load_json, save_json
 from .tools.workspace_tool import WORKSPACE_ROOT
 
 STATE_PATH = WORKSPACE_ROOT / "state" / "quick_links.json"
@@ -53,12 +53,8 @@ class QuickLinksRequest(BaseModel):
 
 
 def load() -> list[dict]:
-    try:
-        raw = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
     links = []
-    for item in raw if isinstance(raw, list) else []:
+    for item in load_json(STATE_PATH, []):
         try:
             links.append(QuickLink.model_validate(item).model_dump())
         except ValueError:
@@ -69,10 +65,7 @@ def load() -> list[dict]:
 def save(links: list[QuickLink]) -> list[dict]:
     data = [link.model_dump() for link in links]
     with _lock:
-        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.replace(STATE_PATH)
+        save_json(STATE_PATH, data)
     return data
 
 

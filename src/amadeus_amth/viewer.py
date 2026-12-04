@@ -16,7 +16,6 @@ Saved to workspace/state/shown.json (the last MAX_SHOWS sets), so a viewer
 card in the chat still opens after a restart.
 """
 
-import json
 import mimetypes
 import os
 import secrets
@@ -28,6 +27,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
 from .clock import local_now
+from .state import load_json, save_json
 from .tools.workspace_tool import WORKSPACE_ROOT
 
 STATE_PATH = WORKSPACE_ROOT / "state" / "shown.json"
@@ -118,18 +118,14 @@ def _file_item(path: Path) -> dict:
 
 
 def _load() -> dict:
-    try:
-        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    return load_json(STATE_PATH, {})
 
 
 def _save(shows: dict):
     if len(shows) > MAX_SHOWS:
         for old in sorted(shows, key=lambda k: shows[k]["at"])[: len(shows) - MAX_SHOWS]:
             del shows[old]
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STATE_PATH.write_text(json.dumps(shows, indent=1), encoding="utf-8")
+    save_json(STATE_PATH, shows, indent=1)
 
 
 def show(paths: list[str], title: str = "") -> tuple[dict | None, list[str]]:

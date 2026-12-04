@@ -40,7 +40,6 @@ import asyncio
 import calendar
 import contextlib
 import contextvars
-import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -48,6 +47,7 @@ from datetime import datetime, timedelta
 from . import chat_log, feedback, followups, outreach
 from .clock import ago, coerce, local_now, quiet_label, quiet_now
 from .memory import core_memory, sleep_time
+from .state import load_json, save_json
 from .structured import parse_json
 from .tools.workspace_tool import WORKSPACE_ROOT
 
@@ -235,13 +235,9 @@ class Heartbeat:
 
     @staticmethod
     def _load() -> dict:
-        try:
-            return json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {}
+        return load_json(STATE_PATH, {})
 
     def _save(self):
-        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         state = {
             "interval_minutes": self.interval,
             "agent_can_adjust": self.agent_can_adjust,
@@ -254,7 +250,7 @@ class Heartbeat:
             "last_full_reply": self.last_full_reply,
             "wakes": [{"at": _iso(w["at"]), "reason": w["reason"]} for w in self.wakes],
         }
-        STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        save_json(STATE_PATH, state)
 
     def _changed_now(self):
         """Save, wake the loop so it re-plans its sleep, and tell open web

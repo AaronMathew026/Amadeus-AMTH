@@ -26,13 +26,13 @@ Two ways past the cards, both chosen by the user:
     Commands the terminal policy refuses outright stay refused either way.
 """
 
-import json
 import secrets
 import threading
 import time
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 
+from .state import load_json, save_json
 from .tools.workspace_tool import WORKSPACE_ROOT
 
 # True while the current agent run is a live chat with the user.
@@ -51,10 +51,7 @@ STATE_PATH = WORKSPACE_ROOT / "state" / "approvals.json"
 
 
 def _load_mode() -> str:
-    try:
-        mode = json.loads(STATE_PATH.read_text(encoding="utf-8")).get("mode")
-    except (OSError, json.JSONDecodeError, AttributeError):
-        return "ask"
+    mode = load_json(STATE_PATH, {}).get("mode")
     return mode if mode in MODES else "ask"
 
 
@@ -72,8 +69,7 @@ def set_mode(new_mode: str):
         raise ValueError(f"unknown approval mode {new_mode!r}")
     with _lock:
         _mode = new_mode
-        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        STATE_PATH.write_text(json.dumps({"mode": new_mode}, indent=2), encoding="utf-8")
+        save_json(STATE_PATH, {"mode": new_mode})
 
 
 def _expire(now: float):
