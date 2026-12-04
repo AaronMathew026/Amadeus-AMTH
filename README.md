@@ -26,10 +26,17 @@ src/amadeus_amth/
   chat_log.py             the daily chat log the UI, heartbeat and history read
   clock.py                the user's clock: timezone, quiet hours
   persona.py              the persona files, and the name IDENTITY.md gives
-  followups.py            check-ins the agent schedules for itself
+  followups.py            scheduled tasks (one-off or repeating) the agent books
   approvals.py            risky terminal commands waiting for the user's OK
   feedback.py             👍 / 👎 on replies
   deepthink.py            DeepThink: parallel drafts, a judge, a retry
+  structured.py           reading the JSON a model was asked for (fenced or
+                          behind a <think> block)
+  emotion.py              the sidebar face: classifies a reply's emotion
+                          after it is on screen
+  uploads.py              files dropped into the chat: saved to uploads/,
+                          readable ones inlined into the message
+  quick_links.py          the sidebar's quick links, saved in workspace/state
   skills.py               the skills index; seeds workspace/skills
   seed_skills/            the playbooks shipped with the code (SKILL.md files)
   models.py               request schemas
@@ -55,6 +62,7 @@ src/amadeus_amth/
   tools/heartbeat_tool.py schedule / cancel / set_heartbeat — the agent books its own work
   tools/web_tool.py       web_search (SearXNG) and web_fetch
   tools/calendar_tool.py  calendar_events — read-only, via the gog CLI
+  tools/lights_tool.py    lights — Tuya / Smart Life lights via the Tuya Cloud
   tools/ntfy_tool.py      the ntfy client outreach.py pushes through (not a
                           tool the model gets)
   web/                    the web chat client (index.html, PWA manifest, icon)
@@ -220,7 +228,7 @@ Most beats have nothing to do, so a beat is cheap until it isn't:
 * **A pre-check runs first**: one structured, tool-free call that sees the
   core memory, scheduled tasks and the end of the conversation and answers
   "worth a full run?". Skipped beats are logged with the reason. A beat
-  with a task due, a booked beat, or one more than six hours after the
+  with a task due, a booked beat, or one more than three hours after the
   last full run always runs in full. `BEAT_TRIAGE=0` turns the pre-check off.
 
 Beats and routines run on a copy of the conversation and leave it as it was;
