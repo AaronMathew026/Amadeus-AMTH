@@ -216,7 +216,3 @@ class STR_Memory():
                 1,
                 {"role": "system", "content": f"Summary of the earlier conversation:\n{summary}"},
             )
-
-    def clear_memory(self):
-        # Manual-reset utility. Keeps only the system prompt.
-        del self.memory[1:]

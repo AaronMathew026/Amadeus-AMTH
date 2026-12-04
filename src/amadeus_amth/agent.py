@@ -586,12 +586,6 @@ class Amadeus:
             print(f"[agent] Persona loaded from {WORKSPACE_ROOT}: {', '.join(PERSONA_FILES)}.")
         self.missing_persona = missing
 
-    def refresh_system_prompt(self):
-        """Re-read the persona files (and core memory, follow-ups and the
-        skills index). chat() does the same off the event loop, so every
-        chat, beat and routine starts from the files as they are on disk now."""
-        self._set_system_prompt(self.build_system_prompt())
-
     def _set_system_prompt(self, prompt: str):
         self.system_prompt = prompt
         self.str_mem.memory[0] = {"role": "system", "content": prompt}

@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from . import chat_log, feedback, followups, outreach
-from .clock import TIMEZONE, ago, coerce, local_now, quiet_ends_at, quiet_label, quiet_now  # noqa: F401 (re-exported)
+from .clock import ago, coerce, local_now, quiet_label, quiet_now
 from .memory import core_memory, sleep_time
 from .structured import parse_json
 from .tools.workspace_tool import WORKSPACE_ROOT

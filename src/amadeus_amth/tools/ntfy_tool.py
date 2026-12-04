@@ -1,7 +1,8 @@
-"""ntfy tools — let the model ping the user's phone in real time via ntfy.sh.
+"""The ntfy client: push a notification to the user's phone via ntfy.sh.
 
-One tool, one job: send_ntfy posts a push notification to the user's personal
-topic. The topic URL lives only in .env (TOPIC_URL) — never in source — so it
+Not a tool the model gets: outreach.py pushes through send_ntfy, and
+message_tool's send_ntfy alias routes old playbooks to send_message. It posts
+to the user's personal topic. The topic URL lives only in .env (TOPIC_URL) — never in source — so it
 cannot leak through the public repo. It is read at call time (after agent.py's
 load_dotenv) and there is deliberately no parameter that can redirect a send:
 prompt injection can choose the words, never the destination.
@@ -88,44 +89,3 @@ def send_ntfy(
         f"Ping accepted by ntfy.sh (HTTP {payload.get('code', 200)}). "
         f"Message id: {ntfy_id}."
     )
-
-
-SCHEMAS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "send_ntfy",
-            "description": (
-                "Sends a real-time push notification to the user's phone via ntfy.sh. "
-                "For time-sensitive pings only — reminders, schedule changes, error "
-                "alerts, AFK pages. Non-urgent items belong in the next session brief "
-                "instead; do not spam the channel."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "message": {
-                        "type": "string",
-                        "description": "Body text of the notification.",
-                    },
-                    "title": {
-                        "type": "string",
-                        "description": "Short headline shown above the body. Defaults to '📡 AMADEUS'.",
-                    },
-                    "priority": {
-                        "type": "string",
-                        "enum": list(VALID_PRIORITIES),
-                        "description": "Urgency: 'high' only when the user needs to look now; 'default' for FYIs.",
-                    },
-                    "tags": {
-                        "type": "string",
-                        "description": "Comma-separated emoji/tag names shown with the notification (e.g. 'bell', 'rotating_light').",
-                    },
-                },
-                "required": ["message"],
-            },
-        },
-    }
-]
-
-FUNCTIONS = {"send_ntfy": send_ntfy}
