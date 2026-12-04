@@ -49,6 +49,7 @@ from .clock import ago, coerce, local_now, quiet_label, quiet_now
 from .memory import core_memory, sleep_time
 from .state import load_json, save_json
 from .structured import parse_json
+from .tools import calendar_tool
 from .tools.workspace_tool import WORKSPACE_ROOT
 
 STATE_PATH = WORKSPACE_ROOT / "state" / "heartbeat.json"
@@ -406,7 +407,10 @@ class Heartbeat:
             return ""
         return f"Your last heartbeat ({self.last_full_beat:%a %H:%M}), working on your own, did: {self.last_full_reply}"
 
-    def _context_lines(self) -> list[str]:
+    def _context_lines(self, calendar: str | None = None) -> list[str]:
+        """What every beat, triage and routine is told first. `calendar` is
+        calendar_tool.upcoming()'s listing: beats and triage pass it,
+        routines (whose playbooks read the calendar themselves) don't."""
         now = local_now()
         lines = [
             f"[Heartbeat · {now:%a %d %b, %H:%M} · every {self.interval} min]",
@@ -420,10 +424,12 @@ class Heartbeat:
         if recent:
             lines.append("Your last messages to them (never repeat these):")
             lines += [f"- [{t['day'][5:]} {t['time']}] {t['text'][:200]}" for t in recent]
+        if calendar is not None:
+            lines.append(f"Their calendar, today and tomorrow:\n{calendar or '(nothing on)'}")
         return lines
 
-    def _beat_prompt(self, agent, reason: str | None, due: list[dict]) -> str:
-        lines = self._context_lines()
+    def _beat_prompt(self, agent, reason: str | None, due: list[dict], calendar: str | None = None) -> str:
+        lines = self._context_lines(calendar)
         if due:
             lines.append("Scheduled tasks due now:")
             for i in due:
@@ -443,7 +449,7 @@ class Heartbeat:
             lines.append(f"You asked to be woken for this: {reason}")
         return "\n".join(lines) + "\n\n" + agent.housekeeping_prompt + "\n\n" + BEAT_DIRECTIVE
 
-    async def _triage(self, agent) -> tuple[bool, str]:
+    async def _triage(self, agent, calendar: str | None = None) -> tuple[bool, str]:
         """The cheap pre-check: (act, reason). Fails open: if the model can't
         answer, the beat runs."""
         if self.last_full_beat is None or local_now() - self.last_full_beat > TRIAGE_STALE:
@@ -454,7 +460,7 @@ class Heartbeat:
         ][-12:]
         conversation = "\n".join(f"{m['role']}: {m['content'][:300]}" for m in recent)
         content = "\n".join([
-            *self._context_lines(),
+            *self._context_lines(calendar),
             f"Last full run: {ago(self.last_full_beat)}.",
             "",
             "Core memory:", core_memory.read() or "(empty)",
@@ -503,13 +509,16 @@ class Heartbeat:
         if quiet_now() and not reason and not due:
             # Not logged: one line per beat all night says nothing.
             return self._record_beat(f"skipped: quiet hours ({quiet_label()})", skipped=True, log=False)
+        # Fetched only for a beat that gets this far (not one skipped for
+        # quiet hours), in a worker thread: gog is a subprocess.
+        calendar = await asyncio.to_thread(calendar_tool.upcoming)
         if TRIAGE and not reason and not due:
-            act, why = await self._triage(agent)
+            act, why = await self._triage(agent, calendar)
             if not act:
                 print(f"Heartbeat: skipped by triage ({why})")
                 return self._record_beat(f"skipped: {why}", skipped=True)
 
-        prompt = self._beat_prompt(agent, reason, due)
+        prompt = self._beat_prompt(agent, reason, due, calendar)
         reply = await self._run_unprompted(agent, prompt)
         if reply == agent.UNREACHABLE_REPLY:
             # Leave the tasks due and come back in a few minutes.

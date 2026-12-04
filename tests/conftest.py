@@ -21,6 +21,10 @@ os.environ["AMADEUS_ALLOWED_ORIGINS"] = ""
 os.environ["AMADEUS_CONFIRM_RISKY"] = "1"
 os.environ["BEAT_TRIAGE"] = "1"
 os.environ["SYSTEM_PROMPT"] = ""
+# gog is installed on the dev box: no test may reach the owner's real calendar.
+# Tests that want the heartbeat's calendar line fake it and switch it on.
+os.environ["GOG_BIN"] = str(_ROOT / "no-gog-here")
+os.environ["BEAT_CALENDAR"] = "0"
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 

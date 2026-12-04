@@ -218,7 +218,8 @@ While the server runs, `heartbeat.py` can wake the agent every
 `HEARTBEAT_MINUTES` (default 60) with the housekeeping prompt and some
 context: the time, how long the user has been quiet, when it last reached
 out, the text of its last few unprompted messages (so it doesn't repeat
-itself), what the last full beat did, and any scheduled tasks due. The agent decides for itself whether to
+itself), what the last full beat did, any scheduled tasks due, and (when gog
+is set up) the calendar for today and tomorrow. The agent decides for itself whether to
 tidy up, file something in memory, or message the user.
 
 Most beats have nothing to do, so a beat is cheap until it isn't:
@@ -226,7 +227,7 @@ Most beats have nothing to do, so a beat is cheap until it isn't:
 * **Quiet hours skip it**, unless a scheduled task is due (or you pressed
   "Run a beat now").
 * **A pre-check runs first**: one structured, tool-free call that sees the
-  core memory, scheduled tasks and the end of the conversation and answers
+  core memory, scheduled tasks, the calendar and the end of the conversation and answers
   "worth a full run?". Skipped beats are logged with the reason. A beat
   with a task due, a booked beat, or one more than three hours after the
   last full run always runs in full. `BEAT_TRIAGE=0` turns the pre-check off.
@@ -489,6 +490,7 @@ All optional except `BASE_MODEL`:
 | `QUIET_HOURS` | e.g. `23-7`; only urgent messages get through. Blank turns it off |
 | `CONSOLIDATE_AFTER_IDLE_MINUTES` | quiet time before memory consolidation (default 20) |
 | `BEAT_TRIAGE` | `0` runs every beat in full instead of pre-checking it (default on) |
+| `BEAT_CALENDAR` | `0` leaves today's and tomorrow's calendar out of beats and the pre-check (default on when gog is installed; fetched at most every 30 minutes, 10 s timeout) |
 | `STR_MEMORY_CHARS` | the conversation's size budget in characters (default 60000) |
 | `AMADEUS_MEMORY_DIR` | relocates the long-term memory store |
 | `AMADEUS_CONFIRM_RISKY` | `0` lets risky terminal commands run without approval (default on) |
