@@ -19,7 +19,6 @@ from .persona import DEFAULT_NAME, PERSONA_FILES, read_persona
 from .tools import (
     ask_tool,
     calendar_tool,
-    followup_tool,
     heartbeat_tool,
     lights_tool,
     memory_tool,
@@ -179,19 +178,16 @@ PROACTIVE_GUIDE = (
     "the same point twice, one message rather than several, as short as a "
     "text, and in your own voice. A heartbeat with nothing worth saying stays "
     "silent.\n"
-    "- When they mention something with a time attached that you'd want to "
-    "ask about afterwards (an interview, an exam, a deadline, a trip), "
-    "add_followup for just after it. A heartbeat hands it back to you when "
-    "it's due; close it with resolve_followup once you've checked in.\n"
-    "- You set your own pace: set_heartbeat changes how often you wake (more "
-    "often on a busy day or while waiting on something, less overnight), and "
-    "wake_me_in books one extra beat when you need to check back at a "
-    "particular time.\n"
-    "- When the user asks you to watch, keep checking or liaise with "
-    "something (a terminal, a Claude Code session in tmux, a build) every N "
-    "minutes or until they say stop, set it up with watch_every. It keeps "
-    "running on its own until stop_watch; one-off wakes and a faster "
-    "heartbeat don't last.\n"
+    "- schedule is how you do anything later on your own, and it lasts: "
+    "once at a time (when they mention an interview, an exam or a trip, a "
+    "check-in for just after it), once in N minutes (see if the build "
+    "finished), or every N minutes until you cancel it, for anything they "
+    "ask you to watch, keep checking or liaise with (a terminal, a Claude "
+    "Code session in tmux, a reply they're waiting on) or to do 'until I say "
+    "stop'. Each run is a full heartbeat, and a repeating one is handed what "
+    "its last run did. cancel stops one. set_heartbeat only changes how often "
+    "your general heartbeat looks around (faster on a busy day, slower "
+    "overnight).\n"
     "- The morning brief and the Sunday weekly digest arrive on their own "
     "schedule; don't recreate them on heartbeats.\n"
     "- Assistant messages in the conversation that start with \"(reached "
@@ -218,7 +214,7 @@ DEFAULT_HOUSEKEEPING_PROMPT = os.getenv("HOUSEKEEPING_PROMPT") or (
     "Heartbeat. This is not a message from the user; it's your time to work "
     "for them unprompted. Look at what has changed: recent conversation, the "
     "workspace, upcoming deadlines in core memory and long-term memory, and "
-    "any follow-ups due. Do any useful housekeeping. Then decide whether "
+    "any scheduled tasks due. Do any useful housekeeping. Then decide whether "
     "anything is worth messaging them about right now (send_message) and "
     "whether your heartbeat should speed up or slow down. Your reply here is "
     "a private log line, not a message to them: one or two sentences on what "
@@ -449,7 +445,7 @@ class Amadeus:
                 model=model,
                 schemas=(
                     SCHEMAS + memory_tool.SCHEMAS + terminal_linux.SCHEMAS
-                    + message_tool.SCHEMAS + followup_tool.SCHEMAS + heartbeat_tool.SCHEMAS
+                    + message_tool.SCHEMAS + heartbeat_tool.SCHEMAS
                     + web_tool.SCHEMAS + calendar_tool.SCHEMAS + lights_tool.SCHEMAS + ask_tool.SCHEMAS
                     + show_tool.SCHEMAS
                     + extensions.schemas()
@@ -459,7 +455,6 @@ class Amadeus:
                     **terminal_linux.FUNCTIONS,
                     **memory_functions,
                     **message_tool.FUNCTIONS,
-                    **followup_tool.FUNCTIONS,
                     **heartbeat_tool.build_functions(self.heartbeat),
                     **web_tool.FUNCTIONS,
                     **calendar_tool.FUNCTIONS,
@@ -545,7 +540,7 @@ class Amadeus:
         if persona:
             parts += [PERSONA_HEADER, *persona, PERSONA_FOOTER]
         parts += [core_memory.prompt_section(), followups.prompt_section(),
-                  self.heartbeat.prompt_section(), CONVERSATION_STYLE, PROACTIVE_GUIDE, TOOLS_GUIDE, FORMAT_GUIDE,
+                  CONVERSATION_STYLE, PROACTIVE_GUIDE, TOOLS_GUIDE, FORMAT_GUIDE,
                   skills.prompt_section(), terminal_linux.describe_access(),
                   *extensions.prompt_sections()]
         if missing:

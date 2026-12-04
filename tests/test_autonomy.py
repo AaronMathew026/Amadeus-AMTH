@@ -117,8 +117,7 @@ def test_a_new_followup_wakes_the_sleeping_loop_and_reaches_the_phone(bot, phone
         assert bot.client.sent == []  # next regular beat is an hour away
         item = followups.add("Ask how the dentist went", local_now().strftime("%Y-%m-%d %H:%M"))
         bot.client.beat_turns = [
-            [tool_call("send_message", message="How did the dentist go?"),
-             tool_call("resolve_followup", id=item["id"], outcome="asked")],
+            [tool_call("send_message", message="How did the dentist go?")],
             "Checked in about the dentist.",
         ]
         await wait_until(lambda: bot.heartbeat.last_beat is not None)
@@ -127,7 +126,7 @@ def test_a_new_followup_wakes_the_sleeping_loop_and_reaches_the_phone(bot, phone
     item = asyncio.run(with_loop(bot, scenario))
     assert [p["message"] for p in phone] == ["How did the dentist go?"]  # nobody had the chat open
     assert len(bot.client.sent) == 2  # no triage: a due follow-up goes straight to a full run
-    assert "Follow-ups due now" in _content(bot.client.beat_prompts[0])
+    assert "Scheduled tasks due now" in _content(bot.client.beat_prompts[0])
     assert followups.all_items()[0]["status"] == "done"
     assert bot.heartbeat.last_full_beat is not None
     assert any("dentist" in line for line in proactive_lines())
@@ -140,7 +139,7 @@ def test_a_followup_scheduled_in_chat_is_delivered_by_the_loop(bot, phone, awake
     follow-up, the background loop wakes for it and checks in by itself."""
     due = local_now().strftime("%Y-%m-%d %H:%M")  # stands in for "tomorrow, after the interview"
     bot.client.chat_turns = [
-        [tool_call("add_followup", what="Ask how the Google interview went", due=due)],
+        [tool_call("schedule", task="Ask how the Google interview went", at=due)],
         "Good luck! I'll check in afterwards.",
     ]
     bot.client.beat_turns = [
@@ -157,8 +156,8 @@ def test_a_followup_scheduled_in_chat_is_delivered_by_the_loop(bot, phone, awake
     reply = asyncio.run(with_loop(bot, scenario))
     assert reply == "Good luck! I'll check in afterwards."
     assert phone[0]["message"] == "How did the Google interview go?"
-    # Raised once: surfaced, so the next beat doesn't ask again.
-    assert followups.due_now() == [] and followups.all_items()[0]["surfaced"]
+    # Run once: closed, so the next beat doesn't ask again.
+    assert followups.due_now() == [] and followups.all_items()[0]["status"] == "done"
 
 
 def test_a_booked_wake_runs_in_quiet_hours_and_reads_back_its_reason(bot, phone, monkeypatch):
@@ -180,67 +179,38 @@ def test_a_booked_wake_runs_in_quiet_hours_and_reads_back_its_reason(bot, phone,
     assert bot.heartbeat.wakes == []  # used up
 
 
-def test_the_agent_books_its_own_wake_and_it_survives_a_restart(bot, phone, awake):
-    bot.client.chat_turns = [
-        [tool_call("wake_me_in", minutes=30, reason="See if the deploy finished")],
-        "I'll check back in half an hour.",
-    ]
-    asyncio.run(bot.chat("Keep an eye on the deploy for me"))
-    booked = bot.heartbeat.wakes
-    assert len(booked) == 1 and booked[0]["reason"] == "See if the deploy finished"
-    assert timedelta(minutes=29) < booked[0]["at"] - local_now() <= timedelta(minutes=30)
-
-    # A restart (new Heartbeat) reloads it from workspace/state/heartbeat.json.
-    restarted = Heartbeat()
-    assert [w["reason"] for w in restarted.wakes] == ["See if the deploy finished"]
-
-    # Time passes: the booking is due, and the loop runs it.
-    bot.heartbeat.wakes[0]["at"] = local_now() - timedelta(seconds=1)
-    bot.client.beat_turns = [[tool_call("send_message", message="Deploy's done.")], "Reported the deploy."]
-
-    async def scenario():
-        await wait_until(lambda: bot.heartbeat.last_beat is not None)
-
-    asyncio.run(with_loop(bot, scenario))
-    assert "See if the deploy finished" in _content(bot.client.beat_prompts[0])
-    assert phone[0]["message"] == "Deploy's done."
-
-
-def test_a_watch_keeps_running_remembers_its_last_run_and_stops_when_told(bot, phone, monkeypatch):
-    # Quiet hours and triage would both have skipped a plain beat: a watch runs anyway.
+def test_a_repeating_task_keeps_running_remembers_its_last_run_and_stops_when_told(bot, phone, monkeypatch):
+    # Quiet hours and triage would both have skipped a plain beat: a scheduled task runs anyway.
     monkeypatch.setattr(hb_module, "quiet_now", lambda *a, **k: True)
     bot.client.chat_turns = [
-        [tool_call("watch_every", minutes=5, task="Read tmux session cc and steer Claude to production")],
+        [tool_call("schedule", task="Read tmux session cc and steer Claude to production", every_minutes=5)],
         "Watching it every five minutes.",
     ]
     asyncio.run(bot.chat("Liaise with cc every 5 minutes until I say stop"))
-    [watch] = bot.heartbeat.watches()
-    assert watch["id"] in bot.build_system_prompt()  # a chat knows what is set
+    [task] = followups.open_items()
+    assert task["every"] == 5 and task["id"] in bot.build_system_prompt()  # a chat knows what is set
 
-    # A restart keeps it, even one that outlasted the grace window.
-    watch["at"] = local_now() - timedelta(hours=5)
-    bot.heartbeat._save()
-    assert [w["id"] for w in Heartbeat().watches()] == [watch["id"]]
-
+    # Due now (as after a restart: it's on disk, the loop finds it).
+    followups.resolve(task["id"], reschedule_to=local_now().strftime("%Y-%m-%d %H:%M"))
     bot.client.beat_turns = [
         "Claude asked about tests; told it to run them.",
-        [tool_call("stop_watch", id=watch["id"])],
+        [tool_call("cancel", id=task["id"])],
         "Build shipped; stopped watching.",
     ]
 
     async def scenario():
         await wait_until(lambda: bot.heartbeat.last_beat is not None)
-        [rebooked] = bot.heartbeat.watches()  # not used up
-        assert timedelta(minutes=4) < rebooked["at"] - local_now() <= timedelta(minutes=5)
+        [rebooked] = followups.open_items()  # not used up
+        assert timedelta(minutes=4) < followups._due(rebooked) - local_now() <= timedelta(minutes=5)
         assert "told it to run them" in rebooked["last"]
-        # The next run is handed what the last one did, and can stop the watch.
-        rebooked["at"] = local_now() - timedelta(seconds=1)
-        bot.heartbeat.poke()
-        await wait_until(lambda: not bot.heartbeat.watches())
+        # The next run is handed what the last one did, and can cancel it.
+        followups.resolve(task["id"], reschedule_to=local_now().strftime("%Y-%m-%d %H:%M"))
+        await wait_until(lambda: not followups.open_items())
 
     asyncio.run(with_loop(bot, scenario))
     prompt = _content(bot.client.beat_prompts[-1])
-    assert "Standing watch" in prompt and "told it to run them" in prompt
+    assert "Scheduled tasks due now" in prompt and "told it to run them" in prompt
+    assert followups.all_items()[0]["status"] == "dropped"
 
 
 def test_a_routine_buzzes_the_phone_even_with_the_chat_open_and_runs_once(bot, phone, awake, monkeypatch):

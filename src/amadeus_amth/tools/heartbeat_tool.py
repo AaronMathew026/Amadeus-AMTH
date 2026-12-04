@@ -1,18 +1,23 @@
-"""Heartbeat tools: let the model pace its own heartbeat.
+"""Scheduling tools: how the agent does things later, on its own.
 
-set_heartbeat changes how often it wakes; wake_me_in asks for one early beat
-("check the build in 20 minutes"); watch_every books a beat every N minutes
-until stop_watch ("keep checking the Claude session until I say stop"). Both act on the agent's Heartbeat
-instance, so FUNCTIONS is built by build_functions(heartbeat), like
-memory_tool.
+  * schedule      book a task: once at a time, once in N minutes, or every N
+                  minutes until cancelled (followups.py stores them; the
+                  heartbeat runs each as a full beat when it falls due);
+  * cancel        stop one;
+  * set_heartbeat change how often the general heartbeat wakes.
 
-When the settings panel has switched off "Amadeus may change its own
-heartbeat", set_heartbeat doesn't apply the change: it becomes a request that
-the user is messaged about and can apply or dismiss in Settings.
+set_heartbeat acts on the agent's Heartbeat instance, so FUNCTIONS is built by
+build_functions(heartbeat), like memory_tool. When the settings panel has
+switched off "Amadeus may change its own heartbeat", set_heartbeat doesn't
+apply the change: it becomes a request that the user is messaged about and
+can apply or dismiss in Settings.
 """
 
 import functools
+from datetime import timedelta
 
+from .. import followups
+from ..clock import local_now, stamp
 from ..heartbeat import AGENT_MIN_INTERVAL, MAX_INTERVAL, Heartbeat
 
 
@@ -23,10 +28,40 @@ def _tool(fn):
     def wrapper(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
+        except ValueError as e:
+            return f"Error: {e}"
         except Exception as e:
             return f"Error: {fn.__name__} failed: {e}"
 
     return wrapper
+
+
+@_tool
+def schedule(task: str, at: str = "", in_minutes: int = 0, every_minutes: int = 0) -> str:
+    print(f"[schedule] {task!r} at={at!r} in={in_minutes} every={every_minutes}")
+    in_minutes, every_minutes = int(in_minutes or 0), int(every_minutes or 0)
+    if every_minutes and not AGENT_MIN_INTERVAL <= every_minutes <= MAX_INTERVAL:
+        return f"Error: every_minutes must be between {AGENT_MIN_INTERVAL} and {MAX_INTERVAL}."
+    if at and in_minutes:
+        return "Error: give at or in_minutes, not both."
+    if at:
+        due = followups.parse_due(at)
+    elif in_minutes > 0:
+        due = local_now() + timedelta(minutes=in_minutes)
+    elif every_minutes:
+        due = local_now() + timedelta(minutes=every_minutes)
+    else:
+        return "Error: say when: at, in_minutes or every_minutes."
+    item = followups.add(task, due, every=every_minutes or None)
+    repeat = f", then every {every_minutes} min until you cancel it" if every_minutes else ""
+    return f"Scheduled [{item['id']}]: first run {stamp(due)}{repeat}. It runs as a heartbeat with your task read back."
+
+
+@_tool
+def cancel(id: str) -> str:
+    print(f"[schedule] cancel {id}")
+    item = followups.resolve(id, status="dropped")
+    return f"Cancelled [{item['id']}]: {item['what']}"
 
 
 def build_functions(heartbeat: Heartbeat) -> dict:
@@ -47,55 +82,74 @@ def build_functions(heartbeat: Heartbeat) -> dict:
         heartbeat.set_interval(minutes, by="Amadeus", reason=reason)
         return f"Heartbeat set to every {minutes} minutes; next beat at {heartbeat.next_beat_at:%H:%M}."
 
-    @_tool
-    def watch_every(minutes: int, task: str) -> str:
-        print(f"[heartbeat] watch_every: {minutes} min ({task!r})")
-        if not AGENT_MIN_INTERVAL <= minutes <= MAX_INTERVAL:
-            return f"Error: minutes must be between {AGENT_MIN_INTERVAL} and {MAX_INTERVAL}."
-        if not task.strip():
-            return "Error: say what to do on each run."
-        w = heartbeat.watch(minutes, task)
-        return (
-            f"Watch [{w['id']}] set: every {minutes} min, first run at {w['at']:%H:%M}, "
-            "until you call stop_watch. Each run gets the task and what the last run did."
-        )
-
-    @_tool
-    def stop_watch(id: str) -> str:
-        print(f"[heartbeat] stop_watch: {id}")
-        try:
-            w = heartbeat.stop_watch(id)
-        except ValueError as e:
-            return f"Error: {e}"
-        return f"Watch [{w['id']}] stopped: {w['reason']}"
-
-    @_tool
-    def wake_me_in(minutes: int, reason: str) -> str:
-        print(f"[heartbeat] wake_me_in: {minutes} min ({reason!r})")
-        if not 1 <= minutes <= MAX_INTERVAL:
-            return f"Error: minutes must be between 1 and {MAX_INTERVAL}."
-        at = heartbeat.wake_in(minutes, reason)
-        return (
-            f"You'll get a beat at {at:%H:%M}, with your "
-            "reason read back to you. Your regular interval is unchanged."
-        )
-
-    return {"set_heartbeat": set_heartbeat, "wake_me_in": wake_me_in,
-            "watch_every": watch_every, "stop_watch": stop_watch}
+    return {"set_heartbeat": set_heartbeat, "schedule": schedule, "cancel": cancel}
 
 
 SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "schedule",
+            "description": (
+                "Do something later, on your own. Once at a time (a check-in "
+                "after their interview), once in N minutes (see if the build "
+                "finished), or every N minutes until you cancel it: watching "
+                "a terminal, liaising with a Claude Code session in tmux, "
+                "anything the user says to do 'every N minutes', 'keep an eye "
+                "on' or 'until I say stop'. Each run is a full heartbeat with "
+                "your tools, quiet hours included; a repeating task is handed "
+                "what its last run did. Booked tasks are listed in your "
+                "instructions with their ids."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": (
+                            "What to do, self-contained: which session, file or "
+                            "person, the goal, and when to message the user (e.g. "
+                            "'Read tmux session cc; if Claude is waiting, answer "
+                            "or steer it towards a production-ready build; "
+                            "send_message only on real progress or a question "
+                            "for the user')."
+                        ),
+                    },
+                    "at": {
+                        "type": "string",
+                        "description": "When, in the user's local time: 'YYYY-MM-DD HH:MM'. Also the first run of a repeating task.",
+                    },
+                    "in_minutes": {"type": "integer", "description": "Or: minutes from now."},
+                    "every_minutes": {
+                        "type": "integer",
+                        "description": f"Repeat every N minutes ({AGENT_MIN_INTERVAL}-{MAX_INTERVAL}) until cancelled.",
+                    },
+                },
+                "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel",
+            "description": "Cancel a scheduled task: the user said stop, the job is done, or it no longer matters.",
+            "parameters": {
+                "type": "object",
+                "properties": {"id": {"type": "string", "description": "The task's id."}},
+                "required": ["id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "set_heartbeat",
             "description": (
-                "Change how often your heartbeat wakes you, from now on. Beat more "
-                "often while something needs watching (a busy day, a pending reply, "
-                "a deadline tonight) and less often when nothing will change "
-                "(overnight, a quiet weekend). If you're not allowed to change it "
-                "yourself, this sends the user the request instead. Not for "
-                "watching one thing every few minutes: use watch_every."
+                "Change how often your general heartbeat wakes you to look "
+                "around: faster on a busy day, slower overnight. For a specific "
+                "job at a time or on repeat, use schedule instead. If you're not "
+                "allowed to change it yourself, this sends the user the request."
             ),
             "parameters": {
                 "type": "object",
@@ -110,79 +164,6 @@ SCHEMAS = [
                     },
                 },
                 "required": ["minutes", "reason"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "wake_me_in",
-            "description": (
-                "Schedule one extra beat, for when you need to check back on "
-                "something at a particular time (a build, a reply you're "
-                "expecting, a reminder before an event). Your regular interval "
-                "stays as it is."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "minutes": {"type": "integer", "description": "How many minutes from now."},
-                    "reason": {
-                        "type": "string",
-                        "description": "What to check. It's read back to you on that beat.",
-                    },
-                },
-                "required": ["minutes", "reason"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "watch_every",
-            "description": (
-                "Keep doing something every N minutes until stopped: watch a "
-                "terminal or tmux session, keep steering a Claude Code session "
-                "through a job, check a build or a reply. Use it whenever the "
-                "user says 'every N minutes', 'keep an eye on', 'until I say "
-                "stop' or 'liaise with'. Each run is a full heartbeat (quiet "
-                "hours included) given the task and what the previous run did. "
-                "It stands until stop_watch, so don't book it again."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "minutes": {
-                        "type": "integer",
-                        "description": f"Minutes between runs, {AGENT_MIN_INTERVAL} to {MAX_INTERVAL}.",
-                    },
-                    "task": {
-                        "type": "string",
-                        "description": (
-                            "What to do each run, self-contained: which session or "
-                            "file, the goal, and how to report (e.g. 'Read tmux "
-                            "session cc; if Claude is waiting, answer or steer it "
-                            "towards a production-ready build; ntfy the user only "
-                            "on real progress or a question for them')."
-                        ),
-                    },
-                },
-                "required": ["minutes", "task"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "stop_watch",
-            "description": (
-                "Stop a standing watch, when the user says stop or the job is "
-                "done. Ids are in the watch list in your instructions."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {"id": {"type": "string", "description": "The watch's id."}},
-                "required": ["id"],
             },
         },
     },

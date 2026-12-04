@@ -13,7 +13,7 @@ version goes in a file.
 
 - `list_files chat_logs` and read the last seven daily logs. Skip lines
   marked `(housekeeping beat)`; they're your own sweeps.
-- Follow-ups closed this week (in your instructions, and their outcomes).
+- Scheduled tasks done this week (in your instructions, and their outcomes).
 - Plans, journals and notes changed this week (`grep_files` for this week's
   dates; `list_files` in the folders where plans live).
 - Core memory: what was due this week, and did it happen?

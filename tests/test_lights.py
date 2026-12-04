@@ -191,3 +191,13 @@ def test_animations_save_and_play(cloud):
     assert "no saved animation called 'disco'" in lt.lights_animation("play", "disco")
     assert lt.lights_animation("delete", "ocean") == "Deleted 'ocean'."
     assert "ocean" not in lt.lights_animation("list")
+
+
+def test_one_lights_tool_dispatches_every_action(cloud):
+    assert lt.lights("set", "bedroom", on=False) == "Done: Bedroom A."
+    assert cloud.sent("bulb") == {"switch_led": False, "countdown_1": 0}
+    assert "Desk (bulb): off" in lt.lights("status") and "animations" in lt.lights("status").lower()
+    assert lt.lights("effect", "bulb", effect="fade", colours="red, blue") == "Done: Bedroom A."
+    assert "say which light" in lt.lights("set")
+    assert "action must be one of" in lt.lights("dance")
+    assert [s["function"]["name"] for s in lt.SCHEMAS] == ["lights"]

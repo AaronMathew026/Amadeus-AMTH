@@ -109,22 +109,23 @@ function render(data) {
   feed($("reached-out"), data.today.reached_out, (t) => entry(t.time, t.text), "Nothing yet today.");
   feed($("beats"), data.today.beats, (t) => entry(t.time, t.text), "No beats logged today.");
 
-  // Follow-ups: open ones first, with a way to drop them.
+  // Scheduled tasks: open ones first, with a way to drop them.
   const open = data.followups.filter((f) => f.status === "open");
   const closed = data.followups.filter((f) => f.status !== "open").slice(-5).reverse();
   $("followups-note").textContent = hb.next_followup
     ? `Next one due ${time(hb.next_followup)}; the heartbeat wakes for it.`
-    : "Nothing scheduled. They appear when you mention something worth checking in on.";
+    : "Nothing scheduled. The agent books tasks here when something needs doing later.";
   feed($("followups"), [...open, ...closed], (f) => {
-    const state = f.status === "open" ? (f.surfaced ? "raised, not closed" : "waiting") : f.status;
-    const li = entry(time(f.due), `${f.what} · ${state}${f.outcome ? ` — ${f.outcome}` : ""}`);
+    const state = f.status === "open" ? (f.every ? `every ${f.every} min` : "waiting") : f.status;
+    const note = f.status === "open" ? f.last : f.outcome;
+    const li = entry(time(f.due), `${f.what} · ${state}${note ? ` — ${note}` : ""}`);
     if (f.status !== "open") li.classList.add("muted");
     else li.append(button("Drop", "ghost small", async (e) => {
       e.target.disabled = true;
       try { await send("DELETE", `/followups/${f.id}`); refresh(); } catch (err) { e.target.textContent = err.message; }
     }));
     return li;
-  }, "No follow-ups.");
+  }, "Nothing scheduled.");
 
   feed($("approvals"), data.approvals, (a) => {
     const li = entry("Command", `${a.command} — ${a.reason}`);

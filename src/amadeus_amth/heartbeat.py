@@ -8,10 +8,13 @@ One loop in the background, four jobs:
                first asks one cheap, tool-free question ("is there anything
                here worth a full run?") and only then runs the full agent.
                In quiet hours a beat is skipped unless the agent booked it.
-  * follow-ups check-ins the agent scheduled for itself (followups.py). The
-               loop wakes when one falls due and hands it to that beat, so
-               "how did the interview go?" arrives on time instead of on the
-               next hourly beat that happens to remember it.
+  * scheduled  tasks the agent booked for itself with schedule (followups.py):
+               a one-off at a time, or a job repeating every N minutes until
+               cancelled ("read the Claude Code session in tmux every 5
+               minutes and keep it moving"). The loop wakes when one falls
+               due and runs a full beat for it, quiet hours and triage
+               notwithstanding; a repeating one is handed what its last run
+               did.
   * routines   the morning brief and the Sunday weekly digest, at fixed
                times in the user's timezone. Each follows a playbook in
                workspace/skills, and its reply is sent to them as a message.
@@ -26,11 +29,7 @@ hour's worth at a time, pushing the real conversation out. Only what they
 actually sent the user is kept (agent.remember_sent).
 
 The pace is adjustable: from the settings panel, and by the agent itself
-through set_heartbeat / wake_me_in (tools/heartbeat_tool.py). A watch
-(watch_every) is a booked beat that books itself again every N minutes until
-stop_watch: "check the Claude session every 5 minutes until I say stop". Each
-run is handed what the previous run did, since beats don't keep their own
-conversation. When the panel
+through set_heartbeat (tools/heartbeat_tool.py). When the panel
 has taken that permission away, the agent's change becomes a request the
 user can apply or dismiss. Interval, permission, pending request and the
 routines' last runs are saved to workspace/state/heartbeat.json, so a
@@ -42,7 +41,6 @@ import calendar
 import contextlib
 import json
 import os
-import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -73,10 +71,9 @@ TRIAGE = (os.getenv("BEAT_TRIAGE") or "1").strip().lower() not in ("0", "false",
 # However quiet things look, a full beat runs at least this often, so
 # housekeeping still happens.
 TRIAGE_STALE = timedelta(hours=6)
-# How much of a beat's log line is handed to the next beat (and of a watch
-# run's to the next run of that watch).
+# How much of a beat's log line is handed to the next beat.
 NOTE_CHARS = 600
-# How long to wait before retrying a due follow-up after the model was unreachable.
+# How long to wait before retrying a due task after the model was unreachable.
 FOLLOWUP_RETRY = timedelta(minutes=5)
 
 ROUTINE_PROMPT = (
@@ -176,22 +173,20 @@ class Heartbeat:
         self.last_full_reply = state.get("last_full_reply") or ""
 
         self.next_beat_at = local_now() + timedelta(minutes=self.interval)
-        # Beats booked with wake_me_in, [{"at", "reason"}], soonest first. Kept
+        # Extra beats booked by code (wake_in: an n8n event, the dashboard's
+        # "run now"), [{"at", "reason"}], soonest first. Kept
         # apart from the regular pace: a booking used to be just an earlier
         # next_beat_at plus a reason, so the next hourly beat picked the reason
         # up early. A 05:45 booking made at 01:00 ran in full at 02:00, in
         # quiet hours, booked itself again, and so on every hour all night.
         # Saved, so a restart doesn't forget them.
-        # A watch also carries "id", "every" (minutes) and "last" (what its
-        # previous run did); it is rebooked instead of used up.
         self.wakes = [
-            {**w, "at": at, "reason": str(w.get("reason") or "")}
+            {"at": at, "reason": str(w.get("reason") or "")}
             for w in state.get("wakes") or []
             if isinstance(w, dict) and (at := _parse(w.get("at")))
             # One that fell due hours ago, while the server was down, is no
             # use any more (a "05:45 pre-wake" at noon); same grace as routines.
-            # A watch stands until stopped, so it just runs on the next pass.
-            and (w.get("every") or at + ROUTINE_GRACE > local_now())
+            and at + ROUTINE_GRACE > local_now()
         ]
         self.wakes.sort(key=lambda w: w["at"])
         self.last_beat = None     # {"at", "reply", "skipped"}
@@ -220,12 +215,9 @@ class Heartbeat:
             "feedback_seen": self.feedback_seen,
             "last_full_beat": _iso(self.last_full_beat),
             "last_full_reply": self.last_full_reply,
-            "wakes": self._wakes_out(),
+            "wakes": [{"at": _iso(w["at"]), "reason": w["reason"]} for w in self.wakes],
         }
         STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
-
-    def _wakes_out(self) -> list[dict]:
-        return [{**w, "at": _iso(w["at"])} for w in self.wakes]
 
     def _changed_now(self):
         """Save, wake the loop so it re-plans its sleep, and tell open web
@@ -285,10 +277,8 @@ class Heartbeat:
         unchanged. A booked beat always runs in full, quiet hours included,
         and only once its time has come. Returns when it will run."""
         at = local_now() + timedelta(minutes=minutes)
-        reason = reason or "booked with wake_me_in"
-        near = next(
-            (w for w in self.wakes if not w.get("every") and abs(w["at"] - at) <= self.WAKE_MERGE), None
-        )
+        reason = reason or "booked beat"
+        near = next((w for w in self.wakes if abs(w["at"] - at) <= self.WAKE_MERGE), None)
         if near is not None:
             near["at"], near["reason"] = min(near["at"], at), reason
         else:
@@ -297,62 +287,21 @@ class Heartbeat:
         self._changed_now()
         return min(at, near["at"]) if near else at
 
-    def watch(self, minutes: int, task: str) -> dict:
-        """A standing order: a booked beat every `minutes` with `task` read
-        back, until stop_watch. The first run is `minutes` from now."""
-        w = {"id": secrets.token_hex(3), "at": local_now() + timedelta(minutes=minutes),
-             "reason": task.strip(), "every": minutes, "last": ""}
-        self.wakes.append(w)
-        self.wakes.sort(key=lambda w: w["at"])
-        self._changed_now()
-        return w
-
-    def stop_watch(self, watch_id: str) -> dict:
-        w = next((w for w in self.watches() if w["id"] == watch_id.strip()), None)
-        if w is None:
-            raise ValueError(f"there is no watch with id '{watch_id}'.")
-        self.wakes.remove(w)
-        self._changed_now()
-        return w
-
-    def watches(self) -> list[dict]:
-        return [w for w in self.wakes if w.get("every")]
-
-    def prompt_section(self) -> str:
-        """The standing watches, for the system prompt, so a chat knows what
-        is set and what the last run found."""
-        if not self.watches():
-            return ""
-        lines = []
-        for w in self.watches():
-            line = f"- [{w['id']}] every {w['every']} min, next {w['at']:%H:%M}: {w['reason']}"
-            if w.get("last"):
-                line += f"\n  Last run: {w['last'][:300]}"
-            lines.append(line)
-        return (
-            "Your standing watches (watch_every / stop_watch). Each runs as a "
-            "heartbeat on its own schedule until stopped:\n" + "\n".join(lines)
-        )
-
     @property
     def wake_reason(self) -> str | None:
         """The reason of the soonest booked beat, or None when none is booked."""
         return self.wakes[0]["reason"] if self.wakes else None
 
-    def _take_due_wakes(self) -> list[dict]:
-        """Every booking whose time has come. One-offs are removed; watches
-        are rebooked `every` minutes from now."""
+    def _take_due_wakes(self) -> str | None:
+        """The reasons of every booking whose time has come, removed; None if none has."""
         now = local_now()
         due = [w for w in self.wakes if w["at"] <= now]
         if not due:
-            return []
-        for w in due:
-            if w.get("every"):
-                w["at"] = now + timedelta(minutes=w["every"])
+            return None
         self.wakes = [w for w in self.wakes if w["at"] > now]
-        self.wakes.sort(key=lambda w: w["at"])
         self._save()
-        return due
+        reasons = list(dict.fromkeys(w["reason"] for w in due))
+        return reasons[0] if len(reasons) == 1 else "\n".join(f"- {r}" for r in reasons)
 
     def next_wake(self) -> datetime:
         """When the next beat of any kind runs: the regular one or a booking."""
@@ -365,21 +314,22 @@ class Heartbeat:
         return [(r, r.next_run(now, self.routine_runs.get(r.name))) for r in ROUTINES]
 
     def _followup_wake(self) -> datetime | None:
-        """When the loop should wake for a follow-up: its due time, pushed past
-        quiet hours and past a retry back-off."""
+        """When the loop should wake for a scheduled task: its due time,
+        pushed past a retry back-off."""
         due = followups.next_due()
         if due is None:
             return None
-        due = max(due, quiet_ends_at(max(due, local_now())))
         if self._followup_retry_at:
             due = max(due, self._followup_retry_at)
         return due
 
+    def _due_tasks(self) -> list[dict]:
+        if self._followup_retry_at and local_now() < self._followup_retry_at:
+            return []
+        return followups.due_now()
+
     def _followups_ready(self) -> bool:
-        now = local_now()
-        if quiet_now(now) or (self._followup_retry_at and now < self._followup_retry_at):
-            return False
-        return bool(followups.due_now(now))
+        return bool(self._due_tasks())
 
     async def _sleep_until_due(self):
         # Cleared before planning, so a change that lands while we plan
@@ -428,36 +378,25 @@ class Heartbeat:
             lines += [f"- [{t['day'][5:]} {t['time']}] {t['text'][:200]}" for t in recent]
         return lines
 
-    @staticmethod
-    def _wake_lines(wakes: list[dict]) -> list[str]:
-        lines = []
-        reasons = list(dict.fromkeys(w["reason"] for w in wakes if not w.get("every")))
-        if reasons:
-            reason = reasons[0] if len(reasons) == 1 else "\n".join(f"- {r}" for r in reasons)
-            lines.append(f"You asked to be woken for this: {reason}")
-        for w in wakes:
-            if w.get("every"):
-                lines.append(
-                    f"Standing watch [{w['id']}], every {w['every']} min until stopped: {w['reason']}\n"
-                    f"Your last run of it: {w.get('last') or '(this is the first run)'}\n"
-                    "Do it now, with your tools: look, and act or reply where it's "
-                    "needed, don't just report. Your reply is handed to the next run, "
-                    "so say where things stand. Call stop_watch only when the user "
-                    "has said stop or the job is truly finished."
-                )
-        return lines
-
     def _beat_prompt(self, agent, reason: str | None, due: list[dict]) -> str:
         lines = self._context_lines()
         if due:
-            lines.append("Follow-ups due now:")
-            lines += [f"- {followups.describe(i)}" for i in due]
+            lines.append("Scheduled tasks due now:")
+            for i in due:
+                lines.append(f"- {followups.describe(i)}")
+                if i.get("every"):
+                    lines.append(f"  Your last run of it: {i.get('last') or '(this is the first run)'}")
             lines.append(
-                "Check in on these if they still make sense (one message can cover "
-                "several), then resolve_followup each one."
+                "Do each one now with your tools: look, and act or reply where "
+                "it's needed, don't just report (a check-in with the user is a "
+                "send_message; one message can cover several). After this beat "
+                "one-offs are closed and repeating ones rebooked, with your reply "
+                "kept as the note for their next run, so say where things stand. "
+                "cancel a repeating one only when the user has said stop or the "
+                "job is finished."
             )
         if reason:
-            lines.append(reason)
+            lines.append(f"You asked to be woken for this: {reason}")
         return "\n".join(lines) + "\n\n" + agent.housekeeping_prompt
 
     async def _triage(self, agent) -> tuple[bool, str]:
@@ -509,17 +448,17 @@ class Heartbeat:
         # A booked beat leaves the regular pace alone; a regular one is
         # rescheduled first, so a beat that fails can't fire again at once.
         # A set_heartbeat call during the beat reschedules on top of this.
-        wakes = self._take_due_wakes()
-        reason = "\n".join(self._wake_lines(wakes)) or None
+        reason = self._take_due_wakes()
         if local_now() >= self.next_beat_at:
             self.next_beat_at = local_now() + timedelta(minutes=self.interval)
         print("Heartbeat: beat" + (" (booked)" if reason else ""))
         await self._maybe_consolidate(agent)
 
-        if quiet_now() and not reason:
+        started = local_now()
+        due = self._due_tasks()
+        if quiet_now() and not reason and not due:
             # Not logged: one line per beat all night says nothing.
             return self._record_beat(f"skipped: quiet hours ({quiet_label()})", skipped=True, log=False)
-        due = followups.due_now() if not (self._followup_retry_at and local_now() < self._followup_retry_at) else []
         if TRIAGE and not reason and not due:
             act, why = await self._triage(agent)
             if not act:
@@ -529,16 +468,13 @@ class Heartbeat:
         prompt = self._beat_prompt(agent, reason, due)
         reply = await self._run_unprompted(agent, prompt)
         if reply == agent.UNREACHABLE_REPLY:
-            # Leave the follow-ups due and come back in a few minutes.
+            # Leave the tasks due and come back in a few minutes.
             self._followup_retry_at = local_now() + FOLLOWUP_RETRY
         else:
             self._followup_retry_at = None
-            followups.mark_surfaced([i["id"] for i in due])
+            followups.mark_ran([i["id"] for i in due], reply, started)
             self.last_full_beat = local_now()
             self.last_full_reply = reply.strip()[:NOTE_CHARS]
-            for w in wakes:
-                if w.get("every"):
-                    w["last"] = f"{local_now():%H:%M} {reply.strip()[:NOTE_CHARS]}"
             self._save()
         self._record_beat(reply, skipped=False)
 
@@ -624,7 +560,7 @@ class Heartbeat:
             "agent_can_adjust": self.agent_can_adjust,
             "next_beat_at": self.next_wake().isoformat(timespec="seconds"),
             "wake_reason": self.wake_reason,
-            "wakes": self._wakes_out(),
+            "wakes": [{"at": _iso(w["at"]), "reason": w["reason"]} for w in self.wakes],
             "request": self.request,
             "last_change": self.last_change,
             "last_beat": self.last_beat,

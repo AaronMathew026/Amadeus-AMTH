@@ -205,7 +205,7 @@ def test_triage_can_skip_a_beat(make_agent, monkeypatch):
     assert any("skipped: nothing new" in t for t in beats)
 
 
-def test_due_followup_forces_a_full_beat_and_is_raised_once(make_agent, monkeypatch):
+def test_due_task_forces_a_full_beat_and_is_run_once(make_agent, monkeypatch):
     monkeypatch.setattr(heartbeat_module, "quiet_now", lambda *a: False)
     item = followups.add("Ask how the interview went", (local_now() - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M"))
     bot = make_agent("Checked in about the interview.")
@@ -213,7 +213,7 @@ def test_due_followup_forces_a_full_beat_and_is_raised_once(make_agent, monkeypa
     asyncio.run(bot.heartbeat.beat(bot))
     assert len(bot.client.sent) == 1  # no triage: straight to the full run
     beat_prompt = bot.client.sent[0][-1]["content"]
-    assert "Follow-ups due now" in beat_prompt and item["id"] in beat_prompt
+    assert "Scheduled tasks due now" in beat_prompt and item["id"] in beat_prompt
     assert followups.due_now() == []
     assert committed(bot) == []  # the beat left the conversation alone
 

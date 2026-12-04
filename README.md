@@ -19,7 +19,7 @@ src/amadeus_amth/
                           modes; streams every turn, and re-reads the persona
                           files before every run
   heartbeat.py            the heartbeat loop: beats (with a cheap pre-check),
-                          follow-ups, routines (morning brief, weekly digest)
+                          scheduled tasks, routines (morning brief, weekly digest)
                           and sleep-time consolidation
   outreach.py             messages Amadeus sends first: chat log, live web
                           clients, phone push
@@ -49,11 +49,10 @@ src/amadeus_amth/
                           installed (tmux_bashrc.sh is their rcfile)
   tools/memory_tool.py    save_memory / retrieve_memory / forget_memory
   tools/message_tool.py   send_message — message the user first
-  tools/followup_tool.py  add_followup / resolve_followup
   tools/ask_tool.py       ask_user — a question with buttons
   tools/show_tool.py      show_files — open files or links in the viewer
   viewer.py               what the viewer may serve, and the /show routes
-  tools/heartbeat_tool.py set_heartbeat / wake_me_in — the agent paces itself
+  tools/heartbeat_tool.py schedule / cancel / set_heartbeat — the agent books its own work
   tools/web_tool.py       web_search (SearXNG) and web_fetch
   tools/calendar_tool.py  calendar_events — read-only, via the gog CLI
   tools/ntfy_tool.py      the ntfy client outreach.py pushes through (not a
@@ -186,15 +185,24 @@ Overnight (`QUIET_HOURS`, default `23-7`) only messages the agent marks
 urgent get through. Replies themselves are written like texts: the one thing
 that matters first, the details on request.
 
-## Follow-ups
+## Scheduled tasks
 
-When the user mentions something with a time attached ("interview Thursday at
-2"), the agent schedules a check-in with `add_followup`. They are kept in
-`workspace/state/followups.json` and listed, with their ids, in the system
-prompt. The heartbeat wakes when one falls due (or when quiet hours end, if
-it fell due overnight), hands it to that beat, and marks it raised so it
-isn't repeated beat after beat. The agent closes or moves it with
-`resolve_followup`. The dashboard lists them and can drop one.
+Anything the agent means to do later goes through one tool, `schedule`:
+
+* **once at a time** — "interview Thursday at 2" becomes a check-in for just
+  after it;
+* **once in N minutes** — "see if the build finished in 20 minutes";
+* **every N minutes until cancelled** — "watch the Claude Code session in
+  tmux every 5 minutes and keep it moving until I say stop".
+
+They are kept in `workspace/state/followups.json` and listed, with their ids,
+in the system prompt, so a chat knows what is booked. The heartbeat wakes when
+one falls due and runs a full beat for it, quiet hours and the pre-check
+notwithstanding (`send_message` still holds non-urgent pushes back at night).
+After that beat a one-off is closed, with the beat's log line as its outcome;
+a repeating one is rebooked and handed that log line on its next run, since
+beats don't keep their own conversation. `cancel` stops one; the dashboard
+lists them and can drop one.
 
 ## Heartbeat
 
@@ -202,17 +210,17 @@ While the server runs, `heartbeat.py` can wake the agent every
 `HEARTBEAT_MINUTES` (default 60) with the housekeeping prompt and some
 context: the time, how long the user has been quiet, when it last reached
 out, the text of its last few unprompted messages (so it doesn't repeat
-itself), and any follow-ups due. The agent decides for itself whether to
+itself), what the last full beat did, and any scheduled tasks due. The agent decides for itself whether to
 tidy up, file something in memory, or message the user.
 
 Most beats have nothing to do, so a beat is cheap until it isn't:
 
-* **Quiet hours skip it**, unless the agent booked it with `wake_me_in` (or
-  you pressed "Run a beat now").
+* **Quiet hours skip it**, unless a scheduled task is due (or you pressed
+  "Run a beat now").
 * **A pre-check runs first**: one structured, tool-free call that sees the
-  core memory, open follow-ups and the end of the conversation and answers
+  core memory, scheduled tasks and the end of the conversation and answers
   "worth a full run?". Skipped beats are logged with the reason. A beat
-  with follow-ups due, a booked beat, or one more than six hours after the
+  with a task due, a booked beat, or one more than six hours after the
   last full run always runs in full. `BEAT_TRIAGE=0` turns the pre-check off.
 
 Beats and routines run on a copy of the conversation and leave it as it was;
@@ -223,8 +231,7 @@ The pace is adjustable:
 
 * **Settings → Heartbeat** sets the interval.
 * The agent paces itself with `set_heartbeat` (faster on a busy day, slower
-  overnight) and books a one-off early beat with `wake_me_in` ("check the
-  build in 20 minutes").
+  overnight); specific jobs go through `schedule` instead.
 * Untick **Let Amadeus change its own heartbeat** and `set_heartbeat`
   becomes a request instead: the user is messaged, and can apply or dismiss
   it in Settings.
@@ -366,7 +373,7 @@ audio are served with range requests, so they seek.
 `/dashboard.html` (linked from the sidebar) shows the heartbeat (last beat,
 last full run, whether the pre-check is on, quiet hours), the routines and
 when they next run, today's activity, the messages the agent started, the
-heartbeat log, follow-ups (with Drop), commands waiting for approval, reply
+heartbeat log, scheduled tasks (with Drop), commands waiting for approval, reply
 ratings, memory (how full the conversation is, last consolidation, an
 editable core memory, and a browser to edit or delete long-term memories),
 the skills, which optional connections are configured, and the persona
@@ -383,7 +390,7 @@ uv run python scripts/eval.py      # score a running instance on evals/cases.jso
 The tests cover the agent loop against a scripted model (what is committed,
 what is sent, `ask_user`, approvals, stop, heartbeats), the heartbeat's
 decisions, memory budgeting and condensing, long-term memory editing, the
-chat log, follow-ups, the terminal approval rules, the file tools and the
+chat log, scheduled tasks, the terminal approval rules, the file tools and the
 HTTP guard.
 
 The eval harness sends each case with `ephemeral: true` (nothing logged or
@@ -420,19 +427,20 @@ the tool reports that the calendar is unavailable and the routines carry on.
 
 ## Lights
 
-`lights_list`, `lights_set` and `lights_effect` control Tuya / Smart Life
+One tool, `lights(action, …)`, controls Tuya / Smart Life
 lights (Calex and other Tuya-based brands) through the Tuya Cloud API, via
 [tinytuya](https://github.com/jasonacox/tinytuya). The model works in names,
 percentages and colour names; each light's own value ranges come from its
 function list. A name matches every light containing it ("bedroom"),
 `bulb`/`strip` pick lights by kind, and `all` means every light.
 
-`lights_set` does on/off, brightness, colour, white temperature, preset moods
+Its actions dispatch to the functions in `lights_tool.py`. `set`
+(`lights_set`) does on/off, brightness, colour, white temperature, preset moods
 (night, cosy, relax, reading, focus, bright, movie, sunset, romantic) and an
-off-timer kept on the light itself. `lights_effect` fades or jumps through
+off-timer kept on the light itself. `effect` (`lights_effect`) fades or jumps through
 colours on lights that take custom scenes (`scene_data_v2`, e.g. the Calex
 A60 bulb); a light without them, like the Calex RGBIC strip, can only resume
-the effect last picked in its app. `lights_animation` keeps a library of the
+the effect last picked in its app. `play`/`save`/`delete` (`lights_animation`) keep a library of the
 app's animations in `workspace/state/light_animations.json`: pick one in the
 Calex app, ask the agent to save it under a name, and it can play it again
 later by name. The strip's RGBIC animations live in a data point the standard
@@ -487,13 +495,17 @@ All optional except `BASE_MODEL`:
 ## Terminal access
 
 The agent can run shell commands on the host — one-shot with `run_command`, or
-in a persistent bash session on a pty (`terminal_open`, `terminal_run`,
-`terminal_read`, `terminal_send_keys`, `terminal_interrupt`, `terminal_list`,
-`terminal_close`) that keeps its working directory and environment between
-calls.
+in a persistent bash session that keeps its working directory and environment
+between calls: `terminal_run` (opens the session on first use; `exit` closes
+it), `terminal_read` (new output, or with `screen` what it shows now) and
+`terminal_send_keys` (typing, or a named key such as `C-c` or `Escape`). An
+unknown session name lists the open ones.
 
 With tmux installed, each session is a tmux session on Amadeus's own tmux
-server (`-L amadeus`, separate from yours). It keeps running when the server
+server (`-L amadeus`, separate from yours). `terminal_read` and
+`terminal_send_keys` also work on your own tmux sessions, so the agent can
+watch and talk to a Claude Code session you started; `terminal_run` never
+runs commands in them. It keeps running when the server
 restarts, so the agent can leave a long job going and check on it later, from
 a chat or a heartbeat. You can watch it or take over with
 `tmux -L amadeus attach -t <name>`. The dashboard's Terminals card lists the

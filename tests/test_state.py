@@ -1,4 +1,4 @@
-"""The chat log, follow-ups, feedback and approvals: the agent's saved state."""
+"""The chat log, scheduled tasks, feedback and approvals: the agent's saved state."""
 
 from datetime import timedelta
 
@@ -6,7 +6,7 @@ import pytest
 
 from amadeus_amth import approvals, chat_log, feedback, followups
 from amadeus_amth.clock import local_now
-from amadeus_amth.tools import followup_tool
+from amadeus_amth.tools import heartbeat_tool
 
 
 # ---- chat log ----
@@ -48,32 +48,41 @@ def test_search_and_days(workspace):
 
 # ---- follow-ups ----
 
-def test_followup_lifecycle(workspace):
+def test_scheduled_task_lifecycle(workspace):
     soon = (local_now() - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M")
-    later = (local_now() + timedelta(days=2)).strftime("%Y-%m-%d %H:%M")
-    reply = followup_tool.add_followup("Ask how the interview went", soon)
-    assert "scheduled" in reply
-    followups.add("Check the build", later)
+    reply = heartbeat_tool.schedule("Ask how the interview went", at=soon)
+    assert reply.startswith("Scheduled")
+    heartbeat_tool.schedule("Check the build", in_minutes=60)
+    watch = followups.add("Read tmux session cc", soon, every=5)
 
     due = followups.due_now()
-    assert [i["what"] for i in due] == ["Ask how the interview went"]
+    assert {i["what"] for i in due} == {"Ask how the interview went", "Read tmux session cc"}
     assert "Ask how the interview went" in followups.prompt_section()
 
-    followups.mark_surfaced([due[0]["id"]])
-    assert followups.due_now() == []  # raised once, not every beat
-    assert followups.next_due() is not None  # the later one
+    # After the beat: the one-off is closed with the beat's note, the
+    # repeating one rebooked with it.
+    followups.mark_ran([i["id"] for i in due], "Asked; Claude is running tests.", local_now())
+    assert followups.due_now() == []
+    [one_off] = [i for i in followups.all_items() if i["what"].startswith("Ask")]
+    assert one_off["status"] == "done" and "Claude is running tests" in one_off["outcome"]
+    [rebooked] = [i for i in followups.open_items() if i["id"] == watch["id"]]
+    assert "Claude is running tests" in rebooked["last"]
+    assert timedelta(minutes=4) < followups._due(rebooked) - local_now() <= timedelta(minutes=5)
+    assert "Last run:" in followups.prompt_section()
 
-    assert "closed" in followup_tool.resolve_followup(due[0]["id"], outcome="went well")
+    assert "Cancelled" in heartbeat_tool.cancel(watch["id"])
     assert [i["what"] for i in followups.open_items()] == ["Check the build"]
 
 
-def test_followup_reschedule_and_errors(workspace):
+def test_schedule_reschedule_and_errors(workspace):
     item = followups.add("Call mum", "2026-12-02")
     assert item["due"].endswith("09:00")
     moved = followups.resolve(item["id"], reschedule_to="2026-12-03 18:00")
     assert moved["due"].startswith("2026-12-03T18:00") and moved["status"] == "open"
-    assert followup_tool.add_followup("x", "next thursday").startswith("Error")
-    assert followup_tool.resolve_followup("nope").startswith("Error")
+    assert heartbeat_tool.schedule("x", at="next thursday").startswith("Error")
+    assert heartbeat_tool.schedule("x").startswith("Error")  # no time
+    assert heartbeat_tool.schedule("x", every_minutes=1).startswith("Error")  # too often
+    assert heartbeat_tool.cancel("nope").startswith("Error")
 
 
 def test_followups_wake_hook(workspace):

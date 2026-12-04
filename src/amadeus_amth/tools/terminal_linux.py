@@ -5,11 +5,15 @@ Two ways in:
   * run_command      one-shot. Run a line, wait for it, get the output back.
   * terminal_*       a persistent bash session, which keeps its working
                      directory, its environment and whatever program is still
-                     running in it between calls — a terminal the agent opens
-                     once and keeps using. With tmux installed each session is
-                     a tmux session (tmux.py): it outlives the server and the
-                     user can attach to watch it. Without tmux it is a bash on
-                     a pty owned by this process, which dies with it.
+                     running in it between calls. terminal_run opens it on
+                     first use; terminal_read and terminal_send_keys follow
+                     and answer what runs in it. With tmux installed each
+                     session is a tmux session (tmux.py): it outlives the
+                     server and the user can attach to watch it. The same two
+                     tools also read and type into the user's own tmux
+                     sessions (a Claude Code session they started), though
+                     terminal_run never runs commands in those. Without tmux
+                     a session is a bash on a pty owned by this process.
 
 Every command taken by either route goes through check_command() first, and
 what that lets through is set by the ACCESS_LEVEL constant below.
@@ -643,7 +647,7 @@ def run_command(command: str, cwd: str = None, timeout: int = None) -> str:
         return (
             f"{header}\nKilled after {limit}s — it had not finished. Output so "
             f"far:\n{output or '(none)'}\n\nIf it needs longer, start a session "
-            f"with terminal_open and run it there, where it keeps going between "
+            f"with terminal_run and a session name, where it keeps going between "
             f"calls."
         )
     return (
@@ -713,8 +717,8 @@ class _Session:
     def write(self, text: str) -> None:
         if self.closed or self.proc.poll() is not None:
             raise TerminalError(
-                f"session '{self.name}' has exited. Open a new one with "
-                f"terminal_open."
+                f"session '{self.name}' has exited. terminal_run opens a new "
+                f"one."
             )
         os.write(self.master, text.encode())
 
@@ -773,25 +777,21 @@ def _get(name: str) -> _Session:
     if session.proc.poll() is not None:
         raise TerminalError(
             f"session '{name}' has exited (status {session.proc.returncode}). "
-            f"Close it with terminal_close and open a new one."
+            f"terminal_run 'exit' clears it, then the next terminal_run opens a new one."
         )
     return session
 
 
-@_tool
-def terminal_open(name: str = "main", cwd: str = None) -> str:
+def _open(name: str, cwd: str | None) -> str:
     """Start a persistent bash session and leave it running."""
-    print(f"[terminal] terminal_open: session '{name}' (cwd={cwd or '.'})")
+    print(f"[terminal] opening session '{name}' (cwd={cwd or '.'})")
     if tmux.AVAILABLE:
         return _tmux_open(name, cwd)
     _require_pty()
-    existing = _sessions.get(name)
-    if existing is not None and existing.proc.poll() is None:
-        return f"Session '{name}' is already open."
     if len(_sessions) >= MAX_SESSIONS:
         raise TerminalError(
             f"there are already {MAX_SESSIONS} sessions open "
-            f"({', '.join(sorted(_sessions))}). Close one first."
+            f"({', '.join(sorted(_sessions))}). terminal_run 'exit' in one first."
         )
 
     directory = _resolve_cwd(cwd)
@@ -812,24 +812,80 @@ def terminal_open(name: str = "main", cwd: str = None) -> str:
     )
     time.sleep(0.4)
     session.take()  # discard the login banner and the setup echo
-    return (
-        f"Opened session '{name}' in {directory}. It keeps its working directory "
-        f"and environment between calls — run things in it with terminal_run."
+    return f"Opened session '{name}' in {directory}."
+
+
+def _close(name: str) -> str:
+    print(f"[terminal] closing session '{name}'")
+    if tmux.AVAILABLE:
+        tmux.close_session(name)
+    else:
+        with _sessions_lock:
+            session = _sessions.pop(name, None)
+        if session is not None:
+            session.close()
+    return f"Closed session '{name}'."
+
+
+def _is_open(name: str) -> bool:
+    if tmux.AVAILABLE:
+        return tmux.exists(name)
+    session = _sessions.get(name)
+    return session is not None and session.proc.poll() is None
+
+
+def _is_users(name: str) -> bool:
+    """One of the user's own tmux sessions (and not one of Amadeus's)."""
+    return tmux.AVAILABLE and not tmux.exists(name) and name in tmux.user_sessions()
+
+
+def _unknown(name: str) -> TerminalError:
+    return TerminalError(f"there is no session named '{name}'.\n{terminal_sessions()}")
+
+
+def terminal_sessions() -> str:
+    """Amadeus's sessions and the user's own tmux sessions, as the model reads them."""
+    if tmux.AVAILABLE:
+        mine = _tmux_list()
+        users = tmux.user_sessions()
+        theirs = (
+            "The user's own tmux sessions (terminal_read and terminal_send_keys "
+            "work on them): " + ", ".join(users)
+        ) if users else "The user has no tmux sessions of their own open."
+        return f"Your sessions:\n{mine}\n{theirs}"
+    if not _sessions:
+        return "No terminal sessions are open."
+    return "\n".join(
+        f"{name}: {'running' if s.proc.poll() is None else 'exited'}, started in {s.cwd}"
+        for name, s in sorted(_sessions.items())
     )
 
 
 @_tool
-def terminal_run(command: str, name: str = "main", timeout: int = None) -> str:
-    """Run a command in a session and wait for it to finish."""
+def terminal_run(command: str, name: str = "main", cwd: str = None, timeout: int = None) -> str:
+    """Run a command in a session, opening it first if need be, and wait for it to finish."""
     print(f"[terminal] terminal_run: {command!r} in session '{name}'")
+    if command.strip() == "exit":
+        if not _is_open(name):
+            raise _unknown(name)
+        return _close(name)
     check_command(command)
     if "\n" in command.strip():
         raise TerminalError(
             "a session takes one line at a time. Join the steps with '&&', or "
             "write a script into the workspace and run that."
         )
+    opened = ""
+    if not _is_open(name):
+        if _is_users(name):
+            raise TerminalError(
+                f"'{name}' is one of the user's own tmux sessions; commands don't "
+                "run there. Read it with terminal_read and type into it with "
+                "terminal_send_keys, or use another name for a session of your own."
+            )
+        opened = _open(name, cwd) + "\n"
     if tmux.AVAILABLE:
-        return _tmux_run(command, name, timeout)
+        return opened + _tmux_run(command, name, timeout)
     _require_pty()
     session = _get(name)
     limit = _clamp_timeout(timeout)
@@ -850,43 +906,59 @@ def terminal_run(command: str, name: str = "main", timeout: int = None) -> str:
         if match:
             session.take()
             output = _truncate(_mark_finished(pending[: match.start()]).strip())
-            return f"$ {command}\nexit {match.group(1)}\n{output or '(no output)'}"
+            return f"{opened}$ {command}\nexit {match.group(1)}\n{output or '(no output)'}"
         time.sleep(0.05)
 
     # Still running. Unlike run_command this is not a failure — the command
     # carries on in the session, and the model can watch it or stop it.
     partial = _truncate(_mark_finished(_clean(session.peek())).strip())
     return (
-        f"$ {command}\nStill running after {limit}s. Output so far:\n"
+        f"{opened}$ {command}\nStill running after {limit}s. Output so far:\n"
         f"{partial or '(none)'}\n\nIt is still going in session '{name}' — call "
-        f"terminal_read to see more, or terminal_interrupt to stop it."
+        f"terminal_read to see more, or terminal_send_keys with key 'C-c' to stop it."
     )
 
 
 @_tool
-def terminal_read(name: str = "main", wait: int = 2) -> str:
-    """Read whatever a session has printed since it was last read."""
-    print(f"[terminal] terminal_read: session '{name}' (wait={wait}s)")
-    deadline = time.monotonic() + max(0, min(int(wait), 60))
+def terminal_read(name: str = "main", wait: int = 2, screen: bool = False) -> str:
+    """Read what a session has printed since it was last read, or (screen, and
+    always for the user's own sessions) what it shows right now."""
+    print(f"[terminal] terminal_read: session '{name}' (wait={wait}s, screen={screen})")
+    wait = max(0, min(int(wait or 0), 60))
     if tmux.AVAILABLE:
-        tmux.require(name)
+        users = _is_users(name)
+        if not users and not tmux.exists(name):
+            raise _unknown(name)
+        if screen or users:
+            time.sleep(wait)
+            return _truncate(tmux.capture(name, user=users)) or f"Session '{name}' shows nothing."
+        deadline = time.monotonic() + wait
         while time.monotonic() < deadline and not tmux.peek(name):
             time.sleep(0.05)
         output = _tmux_text(tmux.take(name))
         return output or f"Session '{name}' has printed nothing new."
     _require_pty()
+    if name not in _sessions:
+        raise _unknown(name)
     session = _get(name)
+    deadline = time.monotonic() + wait
     while time.monotonic() < deadline and not session.peek():
         time.sleep(0.05)
     output = _truncate(_mark_finished(_clean(session.take())).strip())
     return output or f"Session '{name}' has printed nothing new."
 
 
+# Named keys terminal_send_keys may press. Without tmux only these few map
+# onto bytes a pty understands.
+KEY = re.compile(r"[A-Za-z0-9-]{1,12}")
+_PTY_KEYS = {"C-c": "\x03", "C-d": "\x04", "Escape": "\x1b", "Enter": "\n", "Tab": "\t"}
+
+
 @_tool
-def terminal_send_keys(text: str, name: str = "main", enter: bool = True) -> str:
+def terminal_send_keys(text: str = "", name: str = "main", enter: bool = True, key: str = "") -> str:
     """Type into a session without waiting for a command to finish — for
-    answering a program that is sitting at a prompt."""
-    print(f"[terminal] terminal_send_keys: {text!r} to session '{name}' (enter={enter})")
+    answering a program sitting at a prompt, or talking to one (Claude Code)."""
+    print(f"[terminal] terminal_send_keys: {text!r} key={key!r} to session '{name}' (enter={enter})")
     if not tmux.AVAILABLE:
         _require_pty()
     if ACCESS_LEVEL is AccessLevel.RESTRICTED:
@@ -894,79 +966,50 @@ def terminal_send_keys(text: str, name: str = "main", enter: bool = True) -> str
             "sending keystrokes is not available at RESTRICTED access, which runs "
             "one complete read-only command at a time."
         )
+    if not text and not key:
+        raise TerminalError("give text to type or a key to press.")
+    if key and not KEY.fullmatch(key):
+        raise TerminalError(f"'{key}' is not a key name like C-c, Escape, Up or Tab.")
+    users = False
     if tmux.AVAILABLE:
-        tmux.require(name)
+        users = _is_users(name)
+        if not users and not tmux.exists(name):
+            raise _unknown(name)
     else:
+        if name not in _sessions:
+            raise _unknown(name)
         session = _get(name)
+        if key and key not in _PTY_KEYS:
+            raise TerminalError(f"without tmux only these keys work: {', '.join(_PTY_KEYS)}.")
 
     # The denylists still apply: if nothing is waiting for input, whatever is
     # typed here lands on the shell's command line like any other command. The
     # RESTRICTED allowlist deliberately does not, since a bare "y" answering a
     # prompt is not a command and would never pass it.
-    reason = _deny(text, _CRITICAL_RULES) or (
-        _deny(text, _MEDIUM_RULES) if ACCESS_LEVEL <= AccessLevel.MEDIUM else None
-    )
-    if reason is not None:
-        raise TerminalError(f"refused: this input {reason}.")
-    _require_approval_if_risky(text)
+    if text:
+        reason = _deny(text, _CRITICAL_RULES) or (
+            _deny(text, _MEDIUM_RULES) if ACCESS_LEVEL <= AccessLevel.MEDIUM else None
+        )
+        if reason is not None:
+            raise TerminalError(f"refused: this input {reason}.")
+        _require_approval_if_risky(text)
 
     if tmux.AVAILABLE:
-        tmux.send(name, text, enter)
-        time.sleep(0.5)
-        output = _tmux_text(tmux.take(name))
+        if key:
+            tmux.send_key(name, key, user=users)
+        if text:
+            tmux.send(name, text, enter, user=users)
+        time.sleep(1.0 if users else 0.5)
+        if users:
+            # A full-screen program redraws rather than prints: show its screen.
+            output = "\n".join(tmux.capture(name, lines=0, user=True).splitlines()[-40:])
+        else:
+            output = _tmux_text(tmux.take(name))
     else:
-        session.write(text + ("\n" if enter else ""))
+        session.write(_PTY_KEYS.get(key, "") + text + ("\n" if enter and text else ""))
         time.sleep(0.5)
         output = _truncate(_mark_finished(_clean(session.take())).strip())
     return output or f"Sent to '{name}'. Nothing printed back yet."
-
-
-@_tool
-def terminal_interrupt(name: str = "main") -> str:
-    """Send Ctrl-C to a session to stop whatever is running in it."""
-    print(f"[terminal] terminal_interrupt: session '{name}'")
-    if tmux.AVAILABLE:
-        tmux.require(name)
-        tmux.interrupt(name)
-        time.sleep(0.4)
-        return f"Sent Ctrl-C to '{name}'.\n{_tmux_text(tmux.take(name))}".strip()
-    _require_pty()
-    session = _get(name)
-    session.write("\x03")
-    time.sleep(0.4)
-    output = _truncate(_mark_finished(_clean(session.take())).strip())
-    return f"Sent Ctrl-C to '{name}'.\n{output}".strip()
-
-
-@_tool
-def terminal_list() -> str:
-    """List the open terminal sessions."""
-    print("[terminal] terminal_list")
-    if tmux.AVAILABLE:
-        return _tmux_list()
-    if not _sessions:
-        return "No terminal sessions are open."
-    rows = []
-    for name, session in sorted(_sessions.items()):
-        state = "running" if session.proc.poll() is None else "exited"
-        rows.append(f"{name}: {state}, started in {session.cwd}")
-    return "\n".join(rows)
-
-
-@_tool
-def terminal_close(name: str = "main") -> str:
-    """Close a session and kill anything still running in it."""
-    print(f"[terminal] terminal_close: session '{name}'")
-    if tmux.AVAILABLE:
-        tmux.require(name)
-        tmux.close_session(name)
-        return f"Closed session '{name}'."
-    with _sessions_lock:
-        session = _sessions.pop(name, None)
-    if session is None:
-        raise TerminalError(f"there is no session named '{name}'.")
-    session.close()
-    return f"Closed session '{name}'."
 
 
 # ---------------------------------------------------------------------------
@@ -997,7 +1040,7 @@ def _tmux_open(name: str, cwd: str | None) -> str:
     if len(open_now) >= MAX_SESSIONS:
         raise TerminalError(
             f"there are already {MAX_SESSIONS} sessions open "
-            f"({', '.join(s['name'] for s in open_now)}). Close one first."
+            f"({', '.join(s['name'] for s in open_now)}). terminal_run 'exit' in one first."
         )
     directory = _resolve_cwd(cwd)
     tmux.open_session(name, directory)
@@ -1015,8 +1058,7 @@ def _tmux_run(command: str, name: str, timeout: int | None) -> str:
         raise TerminalError(
             f"'{running}' is still running in session '{name}', so a new command "
             f"would be typed into it. Follow it with terminal_read, answer it with "
-            f"terminal_send_keys, stop it with terminal_interrupt, or open another "
-            f"session."
+            f"terminal_send_keys (key 'C-c' stops it), or use another session name."
         )
     limit = _clamp_timeout(timeout)
     tmux.skip(name)  # whatever is left from before is not this command's output
@@ -1029,7 +1071,7 @@ def _tmux_run(command: str, name: str, timeout: int | None) -> str:
     return (
         f"$ {command}\nStill running after {limit}s. Output so far:\n"
         f"{output or '(none)'}\n\nIt is still going in session '{name}' — call "
-        f"terminal_read to see more, or terminal_interrupt to stop it."
+        f"terminal_read to see more, or terminal_send_keys with key 'C-c' to stop it."
     )
 
 
@@ -1105,7 +1147,7 @@ SCHEMAS = [
             "description": (
                 "Runs a single shell command on the Ubuntu host, waits for it to "
                 "finish, and returns its output and exit status. Use this for "
-                "one-off commands; use terminal_open and terminal_run instead "
+                "one-off commands; use terminal_run instead "
                 "when a command needs the working directory or environment left "
                 "behind by an earlier one, or when it will take a while. "
                 + _LEVEL_NOTE
@@ -1140,44 +1182,16 @@ SCHEMAS = [
     {
         "type": "function",
         "function": {
-            "name": "terminal_open",
-            "description": (
-                "Opens a persistent bash terminal session on the host and leaves "
-                "it running. The session keeps its working directory, its "
-                "environment variables and any program still running in it "
-                "between calls, so 'cd' and exports stick. " + _SESSION_NOTE
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": (
-                            "A name to refer to this session by later: letters, "
-                            "digits, '-' and '_'. Defaults to 'main'."
-                        ),
-                    },
-                    "cwd": {
-                        "type": "string",
-                        "description": (
-                            "Directory to start in. Relative paths resolve from "
-                            "the workspace root. Omit for the workspace root."
-                        ),
-                    },
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "terminal_run",
             "description": (
-                "Runs one command in an open terminal session and returns its "
-                "output and exit status. If it has not finished when the timeout "
-                "is up it keeps running in the session rather than being killed — "
-                "follow it with terminal_read. " + _LEVEL_NOTE
+                "Runs one command in a named terminal session, opening the "
+                "session first if it isn't open, and returns its output and exit "
+                "status. The session keeps its working directory, environment "
+                "and running programs between calls, so 'cd' and exports stick. "
+                "If the command has not finished when the timeout is up it keeps "
+                "running rather than being killed: follow it with terminal_read. "
+                "The command 'exit' closes the session. " + _SESSION_NOTE + " "
+                + _LEVEL_NOTE
             ),
             "parameters": {
                 "type": "object",
@@ -1190,6 +1204,13 @@ SCHEMAS = [
                         ),
                     },
                     "name": _SESSION_ARG,
+                    "cwd": {
+                        "type": "string",
+                        "description": (
+                            "Where a new session starts. Relative paths resolve "
+                            "from the workspace root. Ignored if it is already open."
+                        ),
+                    },
                     "timeout": {
                         "type": "integer",
                         "description": (
@@ -1209,8 +1230,11 @@ SCHEMAS = [
         "function": {
             "name": "terminal_read",
             "description": (
-                "Returns whatever a session has printed since the last read — the "
-                "way to follow a command that is still running."
+                "Reads a session: what it has printed since the last read (to "
+                "follow a running command), or with screen what it shows right "
+                "now (for full-screen programs like Claude Code). Also reads the "
+                "user's own tmux sessions, always as a screen. An unknown name "
+                "lists every session, yours and the user's."
             ),
             "parameters": {
                 "type": "object",
@@ -1219,9 +1243,13 @@ SCHEMAS = [
                     "wait": {
                         "type": "integer",
                         "description": (
-                            "Seconds to wait for output before giving up. "
-                            "Defaults to 2."
+                            "Seconds to wait for output (for a screen: before "
+                            "looking). Defaults to 2."
                         ),
+                    },
+                    "screen": {
+                        "type": "boolean",
+                        "description": "Read the visible screen and recent scrollback instead of new output.",
                     },
                 },
                 "required": [],
@@ -1233,9 +1261,12 @@ SCHEMAS = [
         "function": {
             "name": "terminal_send_keys",
             "description": (
-                "Types text into a session without waiting for a command to "
-                "finish — for answering a program sitting at a prompt (a "
-                "confirmation, a menu choice). For ordinary commands use "
+                "Types into a session without waiting for a command to finish: "
+                "answering a prompt, or talking to a program such as Claude Code "
+                "(type the message, Enter submits it). key presses one named key "
+                "instead or as well: C-c stops what is running, Escape, Up, Down, "
+                "Tab. Works on the user's own tmux sessions too, and returns what "
+                "the session shows afterwards. For ordinary commands use "
                 "terminal_run."
             ),
             "parameters": {
@@ -1245,48 +1276,13 @@ SCHEMAS = [
                     "name": _SESSION_ARG,
                     "enter": {
                         "type": "boolean",
-                        "description": (
-                            "Whether to press Enter afterwards. Defaults to true."
-                        ),
+                        "description": "Whether to press Enter after the text. Defaults to true.",
+                    },
+                    "key": {
+                        "type": "string",
+                        "description": "A named key to press before the text: C-c, Escape, Up, Down, Tab, Enter.",
                     },
                 },
-                "required": ["text"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "terminal_interrupt",
-            "description": (
-                "Sends Ctrl-C to a session, stopping whatever is running in it "
-                "while leaving the session itself open."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {"name": _SESSION_ARG},
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "terminal_list",
-            "description": "Lists the terminal sessions that are currently open.",
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "terminal_close",
-            "description": (
-                "Closes a terminal session and kills anything still running in it."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {"name": _SESSION_ARG},
                 "required": [],
             },
         },
@@ -1296,11 +1292,7 @@ SCHEMAS = [
 
 FUNCTIONS = {
     "run_command": run_command,
-    "terminal_open": terminal_open,
     "terminal_run": terminal_run,
     "terminal_read": terminal_read,
     "terminal_send_keys": terminal_send_keys,
-    "terminal_interrupt": terminal_interrupt,
-    "terminal_list": terminal_list,
-    "terminal_close": terminal_close,
 }

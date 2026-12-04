@@ -9,7 +9,7 @@ the lights aren't set up and nothing else is affected. The IoT Core service
 on platform.tuya.com is a free trial that expires; when it does, every call
 reports "IoT Core service subscription has expired" until it is extended.
 
-Three tools:
+One tool for the model, `lights(action, ...)`, dispatching to:
   lights_list    every light with its state (on/off, brightness, colour or white, timer)
   lights_set     on/off, brightness, colour, white temperature, a preset mood, an off-timer
   lights_effect  an animated colour effect (fade or jump through colours)
@@ -766,143 +766,83 @@ def lights_animation(action: str = "list", name: str = "", light: str = "") -> s
     raise LightsError("action must be 'list', 'play', 'save' or 'delete'.")
 
 
+_ACTIONS = ("status", "set", "effect", "play", "save", "delete")
+
+
+def lights(
+    action: str = "status", light: str = "", on=None, brightness=None, colour: str = "",
+    temperature=None, preset: str = "", off_in_minutes=None, effect: str = "fade",
+    colours="rainbow", speed=50, name: str = "", color: str = "",
+) -> str:
+    """The model's one lights tool: status, set, effect, or a saved animation."""
+    action = (action or "status").strip().lower()
+    if action == "status":
+        return lights_list() + "\n\n" + lights_animation("list")
+    if not light and action in ("set", "effect"):
+        return "Error: say which light: a name, part of one, 'bulb', 'strip' or 'all'."
+    if action == "set":
+        return lights_set(light, on, brightness, colour or color, temperature, preset, off_in_minutes)
+    if action == "effect":
+        return lights_effect(light, effect or "fade", colours or "rainbow", speed or 50, brightness)
+    if action in ("play", "save", "delete"):
+        return lights_animation(action, name, light)
+    return f"Error: action must be one of {', '.join(_ACTIONS)}."
+
+
 SCHEMAS = [
     {
         "type": "function",
         "function": {
-            "name": "lights_list",
+            "name": "lights",
             "description": (
-                "Lists the user's smart lights (a Calex bulb and a Calex LED strip, "
-                "via Tuya) with their names and current state: on/off, brightness %, "
-                "colour or white temperature, any running effect or off-timer, or offline."
-            ),
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "lights_set",
-            "description": (
-                "Controls the user's smart lights: on/off, brightness, colour, white "
-                "temperature, a preset mood, and an off-timer. Setting brightness, colour, "
-                "temperature or a preset also turns the light on. Change the lights only "
-                "when the user asks or a routine they set up calls for it."
+                "The user's smart lights (a Calex bulb and a Calex LED strip). "
+                "Actions: 'status' lists the lights, their state and saved "
+                "animations; 'set' switches, dims, colours, white-tunes, applies "
+                "a preset or sets an off-timer (any of these also turns the light "
+                "on); 'effect' plays a fade/jump colour effect (custom effects on "
+                "the bulb only; the strip can only 'resume'); 'play', 'save' and "
+                "'delete' manage saved animations by name ('save' captures what "
+                "a light is playing now). Change the lights only when the user "
+                "asks or a routine they set up calls for it."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "action": {"type": "string", "enum": list(_ACTIONS), "description": "Defaults to status."},
                     "light": {
                         "type": "string",
-                        "description": (
-                            "Which light: its name as lights_list shows it, part of a name "
-                            "(e.g. 'bedroom'), 'bulb', 'strip', or 'all'."
-                        ),
+                        "description": "Which light: its name, part of one (e.g. 'bedroom'), 'bulb', 'strip' or 'all'.",
                     },
-                    "on": {"type": "boolean", "description": "true to switch on, false to switch off."},
-                    "brightness": {
-                        "type": "integer",
-                        "description": "Brightness 1-100 (%). 0 switches the light off.",
-                    },
+                    "on": {"type": "boolean", "description": "set: true on, false off."},
+                    "brightness": {"type": "integer", "description": "set/effect: 1-100 (%). 0 switches off."},
                     "colour": {
                         "type": "string",
                         "description": (
-                            "A colour: #RRGGBB or a name (red, orange, amber, yellow, lime, green, "
-                            "teal, cyan, sky blue, blue, indigo, purple, violet, magenta, pink). "
-                            "'warm white', 'white', 'cool white' or 'daylight' switch back to white light."
+                            "set: #RRGGBB or a name (red, orange, amber, yellow, lime, green, teal, "
+                            "cyan, sky blue, blue, indigo, purple, violet, magenta, pink); 'warm white', "
+                            "'white', 'cool white' or 'daylight' go back to white light."
                         ),
                     },
-                    "temperature": {
-                        "type": "integer",
-                        "description": "White colour temperature 0-100: 0 warmest (cosy yellow), 100 coolest (bluish daylight).",
-                    },
+                    "temperature": {"type": "integer", "description": "set: white 0 (warmest) to 100 (coolest)."},
                     "preset": {
                         "type": "string",
                         "enum": list(PRESETS),
-                        "description": (
-                            "A ready-made mood: night (5% warmest), cosy, relax, reading, focus "
-                            "(bright daylight), bright, movie (dim amber), sunset, romantic. "
-                            "Explicit brightness/colour/temperature override its parts."
-                        ),
+                        "description": "set: a mood (night, cosy, relax, reading, focus, bright, movie, sunset, romantic).",
                     },
                     "off_in_minutes": {
                         "type": "integer",
-                        "description": (
-                            f"Switch the light off after this many minutes (1-{MAX_TIMER_MINUTES}), "
-                            "using the light's own timer; it also switches the light on now. 0 cancels a timer."
-                        ),
+                        "description": f"set: switch off after 1-{MAX_TIMER_MINUTES} minutes; 0 cancels a timer.",
                     },
-                },
-                "required": ["light"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "lights_effect",
-            "description": (
-                "Plays an animated colour effect: 'fade' blends smoothly between colours, "
-                "'jump' snaps between them. Only the bulb takes custom effects; the LED "
-                "strip can only 'resume' the effect last chosen in the Calex app. Use "
-                "lights_set to go back to a steady colour or white."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "light": {
-                        "type": "string",
-                        "description": "Which light: a name, part of a name, 'bulb', 'strip' or 'all'.",
-                    },
-                    "effect": {
-                        "type": "string",
-                        "enum": ["fade", "jump", "resume"],
-                        "description": "fade (smooth), jump (snappy), or resume (the app's last effect). Defaults to fade.",
-                    },
+                    "effect": {"type": "string", "enum": ["fade", "jump", "resume"], "description": "effect: defaults to fade."},
                     "colours": {
                         "type": "string",
                         "description": (
-                            f"A palette ({', '.join(PALETTES)}) or 2-{MAX_EFFECT_COLOURS} comma-separated "
-                            "colours, e.g. 'red, blue, purple'. Defaults to rainbow."
+                            f"effect: a palette ({', '.join(PALETTES)}) or 2-{MAX_EFFECT_COLOURS} "
+                            "comma-separated colours. Defaults to rainbow."
                         ),
                     },
-                    "speed": {"type": "integer", "description": "1 (slow) to 100 (fast). Defaults to 50."},
-                    "brightness": {"type": "integer", "description": "Brightness 1-100 (%). Defaults to 100."},
-                },
-                "required": ["light"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "lights_animation",
-            "description": (
-                "The user's saved light animations (the Calex app's moving effects, "
-                "including the LED strip's RGBIC ones). 'play' plays one by name; "
-                "'list' shows what's saved; 'save' captures the animation a light is "
-                "playing right now (the user picks it in the Calex app, then asks you "
-                "to save it) under a name; 'delete' removes one."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["play", "list", "save", "delete"],
-                        "description": "What to do. Defaults to list.",
-                    },
-                    "name": {
-                        "type": "string",
-                        "description": "The animation's name (part of it is enough to play or delete).",
-                    },
-                    "light": {
-                        "type": "string",
-                        "description": (
-                            "play: which light (defaults to the one it was saved from). "
-                            "save: which light to capture from, if more than one is animating."
-                        ),
-                    },
+                    "speed": {"type": "integer", "description": "effect: 1 (slow) to 100 (fast). Defaults to 50."},
+                    "name": {"type": "string", "description": "play/save/delete: the animation's name (part of it is enough)."},
                 },
                 "required": ["action"],
             },
@@ -910,7 +850,4 @@ SCHEMAS = [
     },
 ]
 
-FUNCTIONS = {
-    "lights_list": lights_list, "lights_set": lights_set,
-    "lights_effect": lights_effect, "lights_animation": lights_animation,
-}
+FUNCTIONS = {"lights": lights}

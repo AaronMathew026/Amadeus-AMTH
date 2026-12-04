@@ -13,8 +13,10 @@ three things a bare pty owned by the server process cannot:
     they see when they attach is an ordinary terminal.
 
 All of Amadeus's sessions live on their own tmux server (the `-L amadeus`
-socket), so the agent never sees, types into or kills the user's own tmux
-sessions, and they never see its.
+socket), so the agent never runs commands in or kills the user's own tmux
+sessions. It can look at them and type into them, though (user_sessions,
+capture, send(user=True)): that is how it watches, and talks to, a Claude
+Code session the user started in their own tmux.
 
 How output is read. `pipe-pane` copies everything the pane prints into a log
 file (workspace/state/tmux/<name>.log), and reads take what was appended
@@ -81,10 +83,12 @@ def _env() -> dict:
     return env
 
 
-def _tmux(*args: str, check: bool = True) -> str:
+def _tmux(*args: str, check: bool = True, user: bool = False) -> str:
+    """Run tmux on Amadeus's server, or with `user` on the user's own
+    (default) one."""
     try:
         result = subprocess.run(
-            [TMUX, "-L", SOCKET, *args],
+            [TMUX, *(() if user else ("-L", SOCKET)), *args],
             capture_output=True, text=True, timeout=10, env=_env(),
         )
     except subprocess.TimeoutExpired:
@@ -194,16 +198,37 @@ def close_session(name: str) -> None:
 
 # ---- typing ----
 
-def send(name: str, text: str, enter: bool = True) -> None:
+def send(name: str, text: str, enter: bool = True, user: bool = False) -> None:
     """Type `text` into the session, as keystrokes, and press Enter."""
     if text:
-        _tmux("send-keys", "-t", _pane(name), "-l", "--", text)
+        _tmux("send-keys", "-t", _pane(name), "-l", "--", text, user=user)
+        if enter:
+            # An Enter in the same burst as the text reads as part of a paste
+            # to a TUI (Claude Code), which then leaves the text unsubmitted.
+            time.sleep(0.3)
     if enter:
-        _tmux("send-keys", "-t", _pane(name), "Enter")
+        _tmux("send-keys", "-t", _pane(name), "Enter", user=user)
 
 
-def interrupt(name: str) -> None:
-    _tmux("send-keys", "-t", _pane(name), "C-c")
+def send_key(name: str, key: str, user: bool = False) -> None:
+    """Press one named key: C-c, Escape, Up, Tab, ..."""
+    _tmux("send-keys", "-t", _pane(name), key, user=user)
+
+
+# ---- the user's own sessions, and screens ----
+
+def user_sessions() -> list[str]:
+    """The names of the user's own tmux sessions (the default server)."""
+    out = _tmux("list-sessions", "-F", "#{session_name}", check=False, user=True)
+    return [line for line in out.splitlines() if line]
+
+
+def capture(name: str, lines: int = 120, user: bool = False) -> str:
+    """What the pane shows now, with up to `lines` of scrollback: the way to
+    read a full-screen program (Claude Code, an editor), whose raw output is
+    redraw escapes rather than text."""
+    out = _tmux("capture-pane", "-p", "-J", "-t", _pane(name), "-S", f"-{lines}", user=user)
+    return "\n".join(line.rstrip() for line in out.rstrip().splitlines())
 
 
 # ---- reading ----

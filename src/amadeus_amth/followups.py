@@ -1,19 +1,25 @@
-"""Follow-ups: things the agent has promised itself to check in about, with a time.
+"""Scheduled tasks: what the agent has booked itself to do later, on its own.
 
-"How did the interview go?" used to depend on the model happening to remember
-the interview on the right heartbeat. Now, when the user mentions something
-with a time attached, the agent writes it down here (tools/followup_tool.py):
+One store for everything with a time attached (tools/heartbeat_tool.py's
+schedule / cancel):
 
-    {"id", "what", "due", "created", "status", "surfaced", "outcome"}
+  * a one-off, at a time: "ask how the interview went at 15:30", "check the
+    build in 20 minutes";
+  * a repeating one, every N minutes until cancelled: "read the Claude Code
+    session in tmux every 5 minutes and steer it to a production build".
 
-The heartbeat wakes at the next due time (heartbeat.py), hands the due ones to
-the agent on that beat, and marks them surfaced so the same follow-up is not
-raised beat after beat. The agent closes or reschedules each with
-resolve_followup. Open follow-ups are also listed in the system prompt, so a
-chat can mention them too.
+    {"id", "what", "due", "created", "status", "every", "last", "outcome"}
 
-Stored as JSON in workspace/state/followups.json. Tools run in worker threads,
-hence the lock.
+The heartbeat wakes when one falls due (heartbeat.py) and runs a full beat
+for it, quiet hours included (send_message still holds non-urgent pushes
+back at night). After the beat a one-off is closed, with the beat's log line
+as its outcome; a repeating one is rebooked `every` minutes on, with that log
+line kept as `last` and handed to its next run, since beats don't keep their
+own conversation. Open tasks are listed in the system prompt with their ids,
+so a chat knows what is booked and can cancel it.
+
+Stored as JSON in workspace/state/followups.json (the name predates the
+merge). Tools run in worker threads, hence the lock.
 """
 
 import json
@@ -26,15 +32,17 @@ from .tools.workspace_tool import WORKSPACE_ROOT
 
 PATH = WORKSPACE_ROOT / "state" / "followups.json"
 
-# Closed follow-ups are kept this long, for the dashboard, then dropped.
+# Closed tasks are kept this long, for the dashboard, then dropped.
 KEEP_CLOSED = timedelta(days=30)
 # How many open ones go into the system prompt.
 PROMPT_LIMIT = 10
+# How much of a run's log line is kept for the next run.
+NOTE_CHARS = 600
 
 _lock = threading.Lock()
 
 # Called after any change, from whatever thread made it. The heartbeat sets it
-# so a new follow-up due before the next beat wakes the loop to re-plan.
+# so a task due before the next beat wakes the loop to re-plan.
 on_change = None
 
 
@@ -80,18 +88,20 @@ def _due(item: dict) -> datetime:
     return coerce(datetime.fromisoformat(item["due"]))
 
 
-def add(what: str, due: str) -> dict:
+def add(what: str, due: str | datetime, every: int | None = None) -> dict:
+    """Book a task for `due`; with `every` (minutes) it repeats until cancelled."""
     what = what.strip()
     if not what:
-        raise ValueError("say what to follow up on.")
-    when = parse_due(due)
+        raise ValueError("say what to do.")
+    when = coerce(due) if isinstance(due, datetime) else parse_due(due)
     item = {
         "id": secrets.token_hex(3),
         "what": what,
         "due": when.isoformat(timespec="minutes"),
         "created": local_now().isoformat(timespec="minutes"),
         "status": "open",
-        "surfaced": None,
+        "every": every or None,
+        "last": "",
         "outcome": "",
     }
     with _lock:
@@ -103,15 +113,14 @@ def add(what: str, due: str) -> dict:
 
 
 def resolve(item_id: str, outcome: str = "", reschedule_to: str = "", status: str = "done") -> dict:
-    """Close a follow-up (done, or dropped), or move it to a new time."""
+    """Close a task (done, or dropped), or move it to a new time."""
     with _lock:
         items = _load()
         item = next((i for i in items if i["id"] == item_id.strip()), None)
         if item is None:
-            raise ValueError(f"there is no follow-up with id '{item_id}'.")
+            raise ValueError(f"there is no scheduled task with id '{item_id}'.")
         if reschedule_to:
             item["due"] = parse_due(reschedule_to).isoformat(timespec="minutes")
-            item["surfaced"] = None
             item["status"] = "open"
         else:
             item["status"] = status
@@ -135,40 +144,61 @@ def all_items() -> list[dict]:
 
 
 def due_now(now: datetime | None = None) -> list[dict]:
-    """Open follow-ups whose time has come and that no beat has raised yet."""
+    """Open tasks whose time has come."""
     now = now or local_now()
-    return [i for i in open_items() if not i.get("surfaced") and _due(i) <= now]
+    return [i for i in open_items() if _due(i) <= now]
 
 
-def mark_surfaced(ids: list[str]):
+def mark_ran(ids: list[str], note: str, started: datetime):
+    """After the beat that ran them: close one-offs, rebook repeating ones.
+    A task the beat itself cancelled or moved (its due now after `started`)
+    is left as the agent set it."""
     if not ids:
         return
+    now = local_now()
+    note = f"{now:%H:%M} {note.strip()[:NOTE_CHARS]}"
     with _lock:
         items = _load()
         for item in items:
-            if item["id"] in ids:
-                item["surfaced"] = local_now().isoformat(timespec="minutes")
+            if item["id"] not in ids or item["status"] != "open" or _due(item) > started:
+                continue
+            if item.get("every"):
+                item["due"] = (now + timedelta(minutes=item["every"])).isoformat(timespec="minutes")
+                item["last"] = note
+            else:
+                item["status"] = "done"
+                item["closed"] = now.isoformat(timespec="minutes")
+                item["outcome"] = item.get("outcome") or note
         _save(items)
+    _changed()
 
 
 def next_due() -> datetime | None:
-    """The earliest due time among follow-ups no beat has raised yet."""
-    times = [_due(i) for i in open_items() if not i.get("surfaced")]
+    """The earliest due time among open tasks."""
+    times = [_due(i) for i in open_items()]
     return min(times) if times else None
 
 
 def describe(item: dict) -> str:
-    return f"[{item['id']}] due {stamp(_due(item))}: {item['what']}"
+    line = f"[{item['id']}] due {stamp(_due(item))}: {item['what']}"
+    if item.get("every"):
+        line += f" (repeats every {item['every']} min until cancelled)"
+    return line
 
 
 def prompt_section() -> str:
     items = open_items()
     if not items:
         return ""
-    lines = [describe(i) for i in items[:PROMPT_LIMIT]]
+    lines = []
+    for i in items[:PROMPT_LIMIT]:
+        line = f"- {describe(i)}"
+        if i.get("last"):
+            line += f"\n  Last run: {i['last'][:300]}"
+        lines.append(line)
     if len(items) > PROMPT_LIMIT:
         lines.append(f"(+{len(items) - PROMPT_LIMIT} more)")
     return (
-        "Open follow-ups you've scheduled (add_followup / resolve_followup):\n"
-        + "\n".join(f"- {line}" for line in lines)
+        "Your scheduled tasks (schedule / cancel). Each runs as a heartbeat "
+        "when due:\n" + "\n".join(lines)
     )
