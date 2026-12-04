@@ -218,6 +218,18 @@ def test_due_followup_forces_a_full_beat_and_is_raised_once(make_agent, monkeypa
     assert committed(bot) == []  # the beat left the conversation alone
 
 
+def test_each_beat_is_told_what_the_last_one_did(make_agent, monkeypatch):
+    monkeypatch.setattr(heartbeat_module, "quiet_now", lambda *a: False)
+    monkeypatch.setattr(heartbeat_module, "TRIAGE", False)
+    bot = make_agent("Nudged Claude to run the tests.", "Tests green; nothing to send.")
+    asyncio.run(bot.heartbeat.beat(bot))
+    asyncio.run(bot.heartbeat.beat(bot))
+    second = bot.client.sent[1][-1]["content"]
+    assert "Your last heartbeat" in second and "Nudged Claude to run the tests." in second
+    # A restart remembers it too.
+    assert heartbeat_module.Heartbeat().last_full_reply == "Tests green; nothing to send."
+
+
 def test_unreachable_model_leaves_followups_due(make_agent, monkeypatch):
     monkeypatch.setattr(heartbeat_module, "quiet_now", lambda *a: False)
     followups.add("Check the build", (local_now() - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M"))

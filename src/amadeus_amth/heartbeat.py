@@ -73,8 +73,9 @@ TRIAGE = (os.getenv("BEAT_TRIAGE") or "1").strip().lower() not in ("0", "false",
 # However quiet things look, a full beat runs at least this often, so
 # housekeeping still happens.
 TRIAGE_STALE = timedelta(hours=6)
-# How much of a watch run's log line is handed to the next run.
-WATCH_NOTE_CHARS = 600
+# How much of a beat's log line is handed to the next beat (and of a watch
+# run's to the next run of that watch).
+NOTE_CHARS = 600
 # How long to wait before retrying a due follow-up after the model was unreachable.
 FOLLOWUP_RETRY = timedelta(minutes=5)
 
@@ -170,6 +171,9 @@ class Heartbeat:
         self.feedback_seen = state.get("feedback_seen", 0)
         # When a beat last ran the full agent (not skipped by triage).
         self.last_full_beat = _parse(state.get("last_full_beat"))
+        # What that beat did, its log line: beats run on a throwaway copy of
+        # the conversation, so this is how the next beat knows.
+        self.last_full_reply = state.get("last_full_reply") or ""
 
         self.next_beat_at = local_now() + timedelta(minutes=self.interval)
         # Beats booked with wake_me_in, [{"at", "reason"}], soonest first. Kept
@@ -215,6 +219,7 @@ class Heartbeat:
             "consolidated": self.consolidated,
             "feedback_seen": self.feedback_seen,
             "last_full_beat": _iso(self.last_full_beat),
+            "last_full_reply": self.last_full_reply,
             "wakes": self._wakes_out(),
         }
         STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -415,6 +420,8 @@ class Heartbeat:
             f"You last reached out to them: {ago(outreach.last_posted_at)}.",
             f"Chat open on one of their devices right now: {'yes' if outreach.listening() else 'no'}.",
         ]
+        if self.last_full_reply and self.last_full_beat:
+            lines.append(f"Your last heartbeat ({self.last_full_beat:%a %H:%M}) did: {self.last_full_reply}")
         recent = chat_log.recent_proactive(5)
         if recent:
             lines.append("Your last messages to them (never repeat these):")
@@ -528,9 +535,10 @@ class Heartbeat:
             self._followup_retry_at = None
             followups.mark_surfaced([i["id"] for i in due])
             self.last_full_beat = local_now()
+            self.last_full_reply = reply.strip()[:NOTE_CHARS]
             for w in wakes:
                 if w.get("every"):
-                    w["last"] = f"{local_now():%H:%M} {reply.strip()[:WATCH_NOTE_CHARS]}"
+                    w["last"] = f"{local_now():%H:%M} {reply.strip()[:NOTE_CHARS]}"
             self._save()
         self._record_beat(reply, skipped=False)
 
