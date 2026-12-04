@@ -335,3 +335,15 @@ def test_triage_is_biased_to_act():
     prompt = heartbeat_module.TRIAGE_PROMPT
     assert "most beats should be skipped" not in prompt
     assert "not a reason to skip" in prompt and "open work" in prompt
+
+
+def test_every_advertised_tool_has_a_function_in_its_mode(make_agent):
+    """The schemas a mode shows the model and the functions it can run are
+    listed separately; one without the other is a tool the model calls and
+    gets "no tool named X" for."""
+    bot = make_agent()
+    for key, mode in bot.modes.items():
+        names = [s["function"]["name"] for s in mode.schemas]
+        assert len(names) == len(set(names)), f"{key}: duplicate schema names"
+        missing = set(names) - set(mode.functions)
+        assert not missing, f"{key}: advertised without a function: {sorted(missing)}"
