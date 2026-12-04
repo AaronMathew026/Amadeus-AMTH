@@ -22,12 +22,12 @@ Stored as JSON in workspace/state/followups.json (the name predates the
 merge). Tools run in worker threads, hence the lock.
 """
 
-import json
 import secrets
 import threading
 from datetime import datetime, timedelta
 
 from .clock import coerce, local_now, stamp
+from .state import load_json, save_json
 from .tools.workspace_tool import WORKSPACE_ROOT
 
 PATH = WORKSPACE_ROOT / "state" / "followups.json"
@@ -67,10 +67,7 @@ def parse_due(text: str) -> datetime:
 
 
 def _load() -> list[dict]:
-    try:
-        return json.loads(PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
+    return load_json(PATH, [])
 
 
 def _save(items: list[dict]):
@@ -80,8 +77,7 @@ def _save(items: list[dict]):
         if item["status"] == "open"
         or now - coerce(datetime.fromisoformat(item.get("closed") or item["created"])) < KEEP_CLOSED
     ]
-    PATH.parent.mkdir(parents=True, exist_ok=True)
-    PATH.write_text(json.dumps(keep, indent=2), encoding="utf-8")
+    save_json(PATH, keep)
 
 
 def _due(item: dict) -> datetime:

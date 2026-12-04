@@ -1,10 +1,11 @@
 """The chat log, scheduled tasks, feedback and approvals: the agent's saved state."""
 
+import json
 from datetime import timedelta
 
 import pytest
 
-from amadeus_amth import approvals, chat_log, feedback, followups
+from amadeus_amth import approvals, chat_log, feedback, followups, state
 from amadeus_amth.clock import local_now
 from amadeus_amth.tools import heartbeat_tool
 
@@ -123,3 +124,52 @@ def test_denied_approval_allows_nothing():
     request_id = approvals.request("git push --force", "force-pushes")
     assert approvals.decide(request_id, False)["approved"] is False
     assert not approvals.consume("git push --force")
+
+
+# ---- state files ----
+
+def _due_in(minutes):
+    return (local_now() + timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M")
+
+
+def test_a_save_that_dies_halfway_keeps_the_old_file(workspace, monkeypatch):
+    """The old write_text truncated followups.json first: a crash mid-write
+    left half a file, the next read fell back to [] and the next save made
+    that permanent. Now the old file stays whole until the new one is."""
+    kept = followups.add("Ask how the interview went", _due_in(60))
+    before = followups.PATH.read_text(encoding="utf-8")
+
+    real_dump = json.dump
+
+    def dies_halfway(data, f, **kwargs):
+        f.write(json.dumps(data, **kwargs)[:20])  # part of it reaches the file...
+        raise OSError("No space left on device")   # ...then the write fails
+
+    monkeypatch.setattr(state.json, "dump", dies_halfway)
+    with pytest.raises(OSError):
+        followups.add("Check the build", _due_in(20))
+    monkeypatch.setattr(state.json, "dump", real_dump)
+
+    assert followups.PATH.read_text(encoding="utf-8") == before
+    assert [i["id"] for i in followups.open_items()] == [kept["id"]]
+    # No temporary file is left behind beside it.
+    assert [p.name for p in followups.PATH.parent.iterdir()] == ["followups.json"]
+
+
+def test_a_broken_state_file_is_kept_aside(workspace):
+    followups.PATH.parent.mkdir(parents=True, exist_ok=True)
+    followups.PATH.write_text('[{"id": "abc", "what": "half', encoding="utf-8")
+    assert followups.open_items() == []
+    broken = followups.PATH.with_name("followups.json.broken")
+    assert broken.read_text(encoding="utf-8").startswith('[{"id": "abc"')
+    # Booking a new task replaces the file but not the copy.
+    followups.add("Check the build", _due_in(20))
+    assert len(followups.open_items()) == 1 and broken.is_file()
+
+
+def test_load_json_falls_back_on_the_wrong_type(workspace):
+    path = workspace / "state" / "x.json"
+    assert state.load_json(path, {}) == {}           # missing
+    state.save_json(path, [1, 2])
+    assert state.load_json(path, []) == [1, 2]
+    assert state.load_json(path, {}) == {}           # a list where a dict belongs
