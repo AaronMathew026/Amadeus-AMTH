@@ -21,12 +21,14 @@ wander off doing things while the user is away.
 """
 
 import asyncio
+from datetime import date
 
 from .. import feedback as feedback_log
 from ..structured import parse_json
 from . import core_memory
 
-# Only the tail of a long day goes in; it is what consolidation hasn't seen.
+# Only the end of a long stretch goes in: past this, the oldest days are cut
+# first.
 TRANSCRIPT_CHARS = 30_000
 
 CONSOLIDATE_PROMPT = (
@@ -35,7 +37,8 @@ CONSOLIDATE_PROMPT = (
     "happened and reorganise what you know, so your next conversation starts "
     "from clean notes instead of raw transcript.\n\n"
     "You are given your CORE MEMORY (a short note pinned into every "
-    "conversation) and the CONVERSATION since your last consolidation. Return "
+    "conversation) and the CONVERSATION since your last consolidation, under a "
+    "dated heading for each day, so you can tell when things were said. Return "
     "JSON with two fields:\n"
     '- "core_memory": the complete rewritten core memory in Markdown, under '
     "{limit} characters. Keep what is still true and matters day to day (who "
@@ -69,13 +72,38 @@ CONSOLIDATE_FORMAT = {
 }
 
 
+def _heading(day: str) -> str:
+    if not day:
+        return ""
+    try:
+        return f"--- {day} ({date.fromisoformat(day):%a}) ---"
+    except ValueError:
+        return f"--- {day} ---"
+
+
 def _transcript(turns: list[dict]) -> str:
-    lines = [
-        f"[{t['time']}] {'User' if t['role'] == 'user' else 'You'}"
-        f"{' (reached out)' if t.get('proactive') else ''}: {t['text']}"
-        for t in turns
-    ]
-    return "\n".join(lines)[-TRANSCRIPT_CHARS:]
+    """The turns as text, under a heading per day (each turn's "day"). Over
+    TRANSCRIPT_CHARS the end is kept: whole days are dropped oldest first, and
+    a day kept only in part keeps its heading, so every line can be dated."""
+    days: dict[str, list[str]] = {}
+    for t in turns:
+        days.setdefault(t.get("day") or "", []).append(
+            f"[{t['time']}] {'User' if t['role'] == 'user' else 'You'}"
+            f"{' (reached out)' if t.get('proactive') else ''}: {t['text']}"
+        )
+    chunks, budget = [], TRANSCRIPT_CHARS
+    for day, lines in reversed(days.items()):
+        heading, body = _heading(day), "\n".join(lines)
+        prefix = f"{heading}\n" if heading else ""
+        if len(prefix) + len(body) <= budget:
+            chunks.append(prefix + body)
+            budget -= len(prefix) + len(body) + 1  # and the newline joining it
+            continue
+        room = budget - len(prefix)
+        if room > 0:
+            chunks.append(prefix + body[-room:])
+        break
+    return "\n".join(reversed(chunks))
 
 
 async def consolidate(agent, turns: list[dict], feedback: list[dict] | None = None) -> str:

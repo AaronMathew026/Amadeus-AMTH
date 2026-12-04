@@ -102,6 +102,79 @@ def test_a_failed_consolidation_leaves_the_turns_unseen(workspace, monkeypatch):
     assert "core memory rewritten" in beat.consolidated["summary"]
 
 
+class _Recorder(_Agent):
+    """Answers like _Agent, keeping the transcript each pass was sent."""
+
+    def __init__(self, reply='{"core_memory": "", "facts": []}'):
+        super().__init__(reply)
+        self.sent = []
+
+    async def call_model(self, model, messages, **kwargs):
+        self.sent.append(messages[-1]["content"])
+        return SimpleNamespace(content=self.reply)
+
+
+def _write_day(day, *lines):
+    chat_log.CHAT_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    chat_log.log_path(day).write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+
+
+def test_consolidation_reads_every_day_since_the_last_pass(workspace, monkeypatch):
+    """The server was down two days: the last pass, three days ago, had read
+    one turn of that day. The rest of that day, yesterday and today all need
+    reading; the day with no log is skipped without an empty heading."""
+    monkeypatch.setattr(chat_log, "last_user_time", lambda: None)
+    today = local_now().date()
+    d3, d2, d1 = (today - timedelta(days=n) for n in (3, 2, 1))
+    _write_day(d3, "[09:00] User: already consolidated", "[21:00] User: essay due Monday")
+    _write_day(d1, "[10:00] User: interview is on Thursday")
+    _write_day(today, "[08:00] User: morning")
+    beat = Heartbeat()
+    beat.consolidated = {"date": d3.isoformat(), "turns": 1}
+    agent = _Recorder()
+    asyncio.run(beat._maybe_consolidate(agent))
+
+    sent = agent.sent[0]
+    assert "already consolidated" not in sent
+    for text in ("essay due Monday", "interview is on Thursday", "morning"):
+        assert text in sent
+    headings = [d.isoformat() for d in (d3, d1, today)]
+    positions = [sent.index(h) for h in headings]
+    assert positions == sorted(positions)
+    assert d2.isoformat() not in sent
+    assert beat.consolidated["date"] == today.isoformat() and beat.consolidated["turns"] == 1
+
+
+def test_consolidation_looks_back_at_most_a_week(workspace, monkeypatch):
+    monkeypatch.setattr(chat_log, "last_user_time", lambda: None)
+    today = local_now().date()
+    _write_day(today - timedelta(days=8), "[10:00] User: too old to matter")
+    _write_day(today - timedelta(days=6), "[10:00] User: inside the week")
+    beat = Heartbeat()
+    beat.consolidated = {"date": (today - timedelta(days=10)).isoformat(), "turns": 3}
+    agent = _Recorder()
+    asyncio.run(beat._maybe_consolidate(agent))
+    assert "inside the week" in agent.sent[0]
+    assert "too old to matter" not in agent.sent[0]
+
+
+def test_a_long_transcript_keeps_the_newest_and_dates_what_is_left(monkeypatch):
+    from amadeus_amth.memory import sleep_time
+
+    monkeypatch.setattr(sleep_time, "TRANSCRIPT_CHARS", 200)
+    turns = [
+        {"day": "2026-12-01", "role": "user", "time": "09:00", "text": "old " * 40},
+        {"day": "2026-12-02", "role": "user", "time": "10:00", "text": "middle " * 30},
+        {"day": "2026-12-03", "role": "user", "time": "11:00", "text": "newest"},
+    ]
+    text = sleep_time._transcript(turns)
+    assert len(text) <= 200
+    assert text.rstrip().endswith("newest")
+    assert "2026-12-01" not in text                # the oldest day is cut first...
+    assert text.startswith("--- 2026-12-02")       # ...and a partly kept day keeps its date
+    assert "2026-12-03" in text
+
+
 def test_last_user_time_looks_back_past_midnight(workspace, monkeypatch):
     yesterday = (local_now() - timedelta(days=1)).date()
     chat_log.CHAT_LOG_DIR.mkdir(parents=True, exist_ok=True)

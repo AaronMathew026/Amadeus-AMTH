@@ -42,7 +42,7 @@ import contextlib
 import contextvars
 import os
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from . import chat_log, feedback, followups, outreach
 from .clock import ago, coerce, local_now, quiet_label, quiet_now
@@ -62,6 +62,9 @@ AGENT_MIN_INTERVAL = 5
 # Consolidation waits until the user has been quiet this long, so it never
 # rewrites memory in the middle of a conversation.
 CONSOLIDATE_AFTER_IDLE = timedelta(minutes=int(os.getenv("CONSOLIDATE_AFTER_IDLE_MINUTES") or 20))
+# After days without a pass (the server was down, or no beat found the user
+# idle), consolidation reads each of them, back this many days at most.
+CONSOLIDATE_LOOKBACK_DAYS = 7
 
 # A routine missed while the server was down still runs if it comes back
 # within this window; later than that, a morning brief is no use.
@@ -562,19 +565,16 @@ class Heartbeat:
         if last_user and local_now() - last_user < CONSOLIDATE_AFTER_IDLE:
             return  # mid-conversation
 
-        now = local_now()
-        today = now.date().isoformat()
-        yesterday = (now.date() - timedelta(days=1)).isoformat()
-        turns = chat_log.read_log()
+        today = local_now().date()
         done = self.consolidated
-        if done.get("date") == today:
-            unseen = turns[done.get("turns", 0):]
-        elif done.get("date") == yesterday:
-            # The date rolled over since the last pass: yesterday's tail
-            # (a late-night chat after it) still needs reading.
-            unseen = chat_log.read_log(day=yesterday)[done.get("turns", 0):] + turns
-        else:
-            unseen = turns
+        unseen, turns = [], []
+        for day in self._days_to_consolidate(done.get("date"), today):
+            # The last pass's day is read from where it stopped; later days
+            # whole. A day with no log adds nothing (and no heading).
+            turns = chat_log.read_log(day=day)
+            seen = done.get("turns", 0) if day.isoformat() == done.get("date") else 0
+            unseen += [{**t, "day": day.isoformat()} for t in turns[seen:]]
+        # `turns` is now today's: the next pass starts from its end.
         ratings, total_ratings = feedback.since(self.feedback_seen)
         if not any(t["role"] == "user" for t in unseen) and not ratings:
             return
@@ -587,9 +587,21 @@ class Heartbeat:
             # them read anyway lost that stretch of conversation for good.
             self.consolidated = {**done, "summary": summary, "at": at}
         else:
-            self.consolidated = {"date": today, "turns": len(turns), "summary": summary, "at": at}
+            self.consolidated = {"date": today.isoformat(), "turns": len(turns), "summary": summary, "at": at}
             self.feedback_seen = total_ratings
         self._save()
+
+    @staticmethod
+    def _days_to_consolidate(last: str | None, today: date) -> list[date]:
+        """The days since the last pass, oldest first, that one included (its
+        late-night tail may be unread) and at most CONSOLIDATE_LOOKBACK_DAYS.
+        No pass on record (or an unreadable date) means today only."""
+        try:
+            first = date.fromisoformat(last) if last else today
+        except ValueError:
+            first = today
+        first = min(max(first, today - timedelta(days=CONSOLIDATE_LOOKBACK_DAYS - 1)), today)
+        return [first + timedelta(days=n) for n in range((today - first).days + 1)]
 
     # ---- for the settings panel and dashboard ----
 
