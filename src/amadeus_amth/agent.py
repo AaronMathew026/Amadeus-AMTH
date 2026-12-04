@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from . import approvals, chat_log, deepthink, extensions, followups, outreach, skills, viewer
 from .clock import local_now, stamp
 from .heartbeat import Heartbeat
+from .promises import PROMISE
 from .memory import core_memory
 from .memory.lt_memory import LongTermMemory, format_memories
 from .memory.str_memory import STR_Memory
@@ -275,17 +276,6 @@ TERMINAL_MODE_NOTE = (
     "available in this mode, so do not call them."
 )
 
-# A reply that promises later action ("I'll keep an eye on it", "check-ins
-# every five minutes") with no schedule call behind it in the same exchange.
-# Words alone are forgotten: the next turn starts with no memory of them, so
-# this is how "I'll watch it" became one look and then silence.
-PROMISE = re.compile(
-    r"\b(?:I['’]ll|I will|I['’]m going to|I am going to)\s+(?:\w+\s+){0,3}?"
-    r"(?:keep (?:an )?eye|check (?:back|in|on|again)|follow up|remind|monitor|watch|ping you|"
-    r"get back to you|let you know|circle back|report back|keep you posted|keep checking)"
-    r"|\bevery (?:\d+|few|five|ten|fifteen|twenty|thirty) (?:min|mins|minutes|hours?)\b",
-    re.IGNORECASE,
-)
 PROMISE_NUDGE = (
     "[Not from the user] Your reply promises to do something later, but "
     "nothing is booked, and words alone are forgotten. Back it now with "
