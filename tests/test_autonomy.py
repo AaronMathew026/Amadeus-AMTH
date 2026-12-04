@@ -206,6 +206,43 @@ def test_the_agent_books_its_own_wake_and_it_survives_a_restart(bot, phone, awak
     assert phone[0]["message"] == "Deploy's done."
 
 
+def test_a_watch_keeps_running_remembers_its_last_run_and_stops_when_told(bot, phone, monkeypatch):
+    # Quiet hours and triage would both have skipped a plain beat: a watch runs anyway.
+    monkeypatch.setattr(hb_module, "quiet_now", lambda *a, **k: True)
+    bot.client.chat_turns = [
+        [tool_call("watch_every", minutes=5, task="Read tmux session cc and steer Claude to production")],
+        "Watching it every five minutes.",
+    ]
+    asyncio.run(bot.chat("Liaise with cc every 5 minutes until I say stop"))
+    [watch] = bot.heartbeat.watches()
+    assert watch["id"] in bot.build_system_prompt()  # a chat knows what is set
+
+    # A restart keeps it, even one that outlasted the grace window.
+    watch["at"] = local_now() - timedelta(hours=5)
+    bot.heartbeat._save()
+    assert [w["id"] for w in Heartbeat().watches()] == [watch["id"]]
+
+    bot.client.beat_turns = [
+        "Claude asked about tests; told it to run them.",
+        [tool_call("stop_watch", id=watch["id"])],
+        "Build shipped; stopped watching.",
+    ]
+
+    async def scenario():
+        await wait_until(lambda: bot.heartbeat.last_beat is not None)
+        [rebooked] = bot.heartbeat.watches()  # not used up
+        assert timedelta(minutes=4) < rebooked["at"] - local_now() <= timedelta(minutes=5)
+        assert "told it to run them" in rebooked["last"]
+        # The next run is handed what the last one did, and can stop the watch.
+        rebooked["at"] = local_now() - timedelta(seconds=1)
+        bot.heartbeat.poke()
+        await wait_until(lambda: not bot.heartbeat.watches())
+
+    asyncio.run(with_loop(bot, scenario))
+    prompt = _content(bot.client.beat_prompts[-1])
+    assert "Standing watch" in prompt and "told it to run them" in prompt
+
+
 def test_a_routine_buzzes_the_phone_even_with_the_chat_open_and_runs_once(bot, phone, awake, monkeypatch):
     slot = local_now() - timedelta(minutes=1)
     if slot.date() != local_now().date():

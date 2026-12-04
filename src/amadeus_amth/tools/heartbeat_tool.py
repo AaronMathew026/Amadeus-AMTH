@@ -1,7 +1,8 @@
 """Heartbeat tools: let the model pace its own heartbeat.
 
 set_heartbeat changes how often it wakes; wake_me_in asks for one early beat
-("check the build in 20 minutes"). Both act on the agent's Heartbeat
+("check the build in 20 minutes"); watch_every books a beat every N minutes
+until stop_watch ("keep checking the Claude session until I say stop"). Both act on the agent's Heartbeat
 instance, so FUNCTIONS is built by build_functions(heartbeat), like
 memory_tool.
 
@@ -47,6 +48,28 @@ def build_functions(heartbeat: Heartbeat) -> dict:
         return f"Heartbeat set to every {minutes} minutes; next beat at {heartbeat.next_beat_at:%H:%M}."
 
     @_tool
+    def watch_every(minutes: int, task: str) -> str:
+        print(f"[heartbeat] watch_every: {minutes} min ({task!r})")
+        if not AGENT_MIN_INTERVAL <= minutes <= MAX_INTERVAL:
+            return f"Error: minutes must be between {AGENT_MIN_INTERVAL} and {MAX_INTERVAL}."
+        if not task.strip():
+            return "Error: say what to do on each run."
+        w = heartbeat.watch(minutes, task)
+        return (
+            f"Watch [{w['id']}] set: every {minutes} min, first run at {w['at']:%H:%M}, "
+            "until you call stop_watch. Each run gets the task and what the last run did."
+        )
+
+    @_tool
+    def stop_watch(id: str) -> str:
+        print(f"[heartbeat] stop_watch: {id}")
+        try:
+            w = heartbeat.stop_watch(id)
+        except ValueError as e:
+            return f"Error: {e}"
+        return f"Watch [{w['id']}] stopped: {w['reason']}"
+
+    @_tool
     def wake_me_in(minutes: int, reason: str) -> str:
         print(f"[heartbeat] wake_me_in: {minutes} min ({reason!r})")
         if not 1 <= minutes <= MAX_INTERVAL:
@@ -57,7 +80,8 @@ def build_functions(heartbeat: Heartbeat) -> dict:
             "reason read back to you. Your regular interval is unchanged."
         )
 
-    return {"set_heartbeat": set_heartbeat, "wake_me_in": wake_me_in}
+    return {"set_heartbeat": set_heartbeat, "wake_me_in": wake_me_in,
+            "watch_every": watch_every, "stop_watch": stop_watch}
 
 
 SCHEMAS = [
@@ -70,7 +94,8 @@ SCHEMAS = [
                 "often while something needs watching (a busy day, a pending reply, "
                 "a deadline tonight) and less often when nothing will change "
                 "(overnight, a quiet weekend). If you're not allowed to change it "
-                "yourself, this sends the user the request instead."
+                "yourself, this sends the user the request instead. Not for "
+                "watching one thing every few minutes: use watch_every."
             ),
             "parameters": {
                 "type": "object",
@@ -108,6 +133,56 @@ SCHEMAS = [
                     },
                 },
                 "required": ["minutes", "reason"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "watch_every",
+            "description": (
+                "Keep doing something every N minutes until stopped: watch a "
+                "terminal or tmux session, keep steering a Claude Code session "
+                "through a job, check a build or a reply. Use it whenever the "
+                "user says 'every N minutes', 'keep an eye on', 'until I say "
+                "stop' or 'liaise with'. Each run is a full heartbeat (quiet "
+                "hours included) given the task and what the previous run did. "
+                "It stands until stop_watch, so don't book it again."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "minutes": {
+                        "type": "integer",
+                        "description": f"Minutes between runs, {AGENT_MIN_INTERVAL} to {MAX_INTERVAL}.",
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": (
+                            "What to do each run, self-contained: which session or "
+                            "file, the goal, and how to report (e.g. 'Read tmux "
+                            "session cc; if Claude is waiting, answer or steer it "
+                            "towards a production-ready build; ntfy the user only "
+                            "on real progress or a question for them')."
+                        ),
+                    },
+                },
+                "required": ["minutes", "task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "stop_watch",
+            "description": (
+                "Stop a standing watch, when the user says stop or the job is "
+                "done. Ids are in the watch list in your instructions."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"id": {"type": "string", "description": "The watch's id."}},
+                "required": ["id"],
             },
         },
     },

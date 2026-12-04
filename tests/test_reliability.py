@@ -45,10 +45,10 @@ def test_a_booking_waits_for_its_own_time(workspace):
     beat.next_beat_at = local_now() - timedelta(seconds=1)  # the regular beat is due now
     beat.wake_in(240, "05:45 pre-wake")
     # The regular beat must not pick the booking's reason up early.
-    assert beat._take_due_wakes() is None
+    assert beat._take_due_wakes() == []
     assert beat.wake_reason == "05:45 pre-wake"
     beat.wakes[0]["at"] = local_now() - timedelta(seconds=1)
-    assert beat._take_due_wakes() == "05:45 pre-wake"
+    assert [w["reason"] for w in beat._take_due_wakes()] == ["05:45 pre-wake"]
     assert beat.wakes == []
 
 

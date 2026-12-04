@@ -187,6 +187,11 @@ PROACTIVE_GUIDE = (
     "often on a busy day or while waiting on something, less overnight), and "
     "wake_me_in books one extra beat when you need to check back at a "
     "particular time.\n"
+    "- When the user asks you to watch, keep checking or liaise with "
+    "something (a terminal, a Claude Code session in tmux, a build) every N "
+    "minutes or until they say stop, set it up with watch_every. It keeps "
+    "running on its own until stop_watch; one-off wakes and a faster "
+    "heartbeat don't last.\n"
     "- The morning brief and the Sunday weekly digest arrive on their own "
     "schedule; don't recreate them on heartbeats.\n"
     "- Assistant messages in the conversation that start with \"(reached "
@@ -426,12 +431,12 @@ class Amadeus:
         # Which persona files were missing at the last read, so a change is
         # reported once rather than on every run. None until the first check.
         self.missing_persona = None
+        # Started by app.py's lifespan; lives here because the agent's own
+        # heartbeat tools act on it (and its watches go in the system prompt).
+        self.heartbeat = Heartbeat()
         self.system_prompt = self.build_system_prompt()
         self.str_mem = STR_Memory(self.system_prompt, self.model, self.client)
         self.lt_mem = lt_mem or LongTermMemory()
-        # Started by app.py's lifespan; lives here because the agent's own
-        # heartbeat tools act on it.
-        self.heartbeat = Heartbeat()
 
         # The chat modes, switched from the settings panel. Workspace, web
         # and terminal tools are plain module-level functions, so they can
@@ -540,7 +545,7 @@ class Amadeus:
         if persona:
             parts += [PERSONA_HEADER, *persona, PERSONA_FOOTER]
         parts += [core_memory.prompt_section(), followups.prompt_section(),
-                  CONVERSATION_STYLE, PROACTIVE_GUIDE, TOOLS_GUIDE, FORMAT_GUIDE,
+                  self.heartbeat.prompt_section(), CONVERSATION_STYLE, PROACTIVE_GUIDE, TOOLS_GUIDE, FORMAT_GUIDE,
                   skills.prompt_section(), terminal_linux.describe_access(),
                   *extensions.prompt_sections()]
         if missing:
