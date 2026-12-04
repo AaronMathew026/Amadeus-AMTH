@@ -48,6 +48,7 @@ src/amadeus_amth/
                           store, embedded with bge-m3 via Ollama
   memory/core_memory.py   the pinned note that is always in context
   memory/sleep_time.py    sleep-time memory consolidation
+  memory/review.py        the weekly dry-run review of long-term memory
   memory/semantic_memory/ ChromaDB's persistence directory (generated at
                           runtime, not source)
   tools/workspace_tool.py file tools (read, write, edit, list, grep, move,
@@ -312,6 +313,13 @@ Four layers:
   would be under an hour away or a task the agent booked is already due
   within an hour of it.
 
+Once a week, on a quiet beat, a **memory review** (`memory/review.py`) reads
+the long-term memories most likely to be stale (saved over a month ago, or
+naming a date already past; 40 at most) and suggests which to forget, and why.
+It is a dry run: nothing is deleted. The suggestions go to
+`workspace/state/memory_review.json` to act on from the dashboard;
+`MEMORY_REVIEW=0` turns it off.
+
 ## Skills
 
 Playbooks the agent reads before a kind of task: `workspace/skills/<name>/SKILL.md`,
@@ -505,6 +513,7 @@ All optional except `BASE_MODEL`:
 | `QUIET_HOURS` | e.g. `23-7`; only urgent messages get through. Blank turns it off |
 | `CONSOLIDATE_AFTER_IDLE_MINUTES` | quiet time before memory consolidation (default 20) |
 | `BEAT_TRIAGE` | `0` runs every beat in full instead of pre-checking it (default on) |
+| `MEMORY_REVIEW` | `0` turns off the weekly dry-run review of long-term memory (default on) |
 | `BEAT_CALENDAR` | `0` leaves today's and tomorrow's calendar out of beats and the pre-check (default on when gog is installed; fetched at most every 30 minutes, 10 s timeout) |
 | `STR_MEMORY_CHARS` | the conversation's size budget in characters (default 60000) |
 | `AMADEUS_MEMORY_DIR` | relocates the long-term memory store |

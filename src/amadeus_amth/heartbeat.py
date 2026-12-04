@@ -46,7 +46,7 @@ from datetime import date, datetime, timedelta
 
 from . import chat_log, feedback, followups, outreach
 from .clock import ago, coerce, local_now, quiet_label, quiet_now
-from .memory import core_memory, sleep_time
+from .memory import core_memory, review as memory_review, sleep_time
 from .promises import PROMISE
 from .state import load_json, save_json
 from .structured import parse_json
@@ -64,6 +64,10 @@ AGENT_MIN_INTERVAL = 5
 # Consolidation waits until the user has been quiet this long, so it never
 # rewrites memory in the middle of a conversation.
 CONSOLIDATE_AFTER_IDLE = timedelta(minutes=int(os.getenv("CONSOLIDATE_AFTER_IDLE_MINUTES") or 20))
+# The weekly dry-run review of long-term memory (memory/review.py), on a quiet
+# beat like consolidation. MEMORY_REVIEW=0 turns it off.
+MEMORY_REVIEW = (os.getenv("MEMORY_REVIEW") or "1").strip().lower() not in ("0", "false", "no", "off")
+MEMORY_REVIEW_EVERY = timedelta(days=7)
 # After days without a pass (the server was down, or no beat found the user
 # idle), consolidation reads each of them, back this many days at most.
 CONSOLIDATE_LOOKBACK_DAYS = 7
@@ -220,6 +224,8 @@ class Heartbeat:
         self.consolidated = state.get("consolidated", {})
         # How many feedback entries consolidation has already read.
         self.feedback_seen = state.get("feedback_seen", 0)
+        # The last memory review that ran: {"at", "summary"}.
+        self.memory_review = state.get("memory_review") or {}
         # When a beat last ran the full agent (not skipped by triage).
         self.last_full_beat = _parse(state.get("last_full_beat"))
         # What that beat did, its log line: beats run on a throwaway copy of
@@ -263,6 +269,7 @@ class Heartbeat:
             "last_change": self.last_change,
             "consolidated": self.consolidated,
             "feedback_seen": self.feedback_seen,
+            "memory_review": self.memory_review,
             "last_full_beat": _iso(self.last_full_beat),
             "last_full_reply": self.last_full_reply,
             "wakes": [{"at": _iso(w["at"]), "reason": w["reason"]} for w in self.wakes],
@@ -525,6 +532,7 @@ class Heartbeat:
             self.next_beat_at = local_now() + timedelta(minutes=self.interval)
         print("Heartbeat: beat" + (" (booked)" if reason else ""))
         await self._maybe_consolidate(agent)
+        await self._maybe_review_memory(agent)
 
         started = local_now()
         due = self._due_tasks()
@@ -637,6 +645,24 @@ class Heartbeat:
             self.feedback_seen = total_ratings
         self._save()
 
+    async def _maybe_review_memory(self, agent):
+        """Once a week, while the user is quiet. A review that didn't run
+        (model unreachable) is tried again on the next quiet beat."""
+        if not MEMORY_REVIEW:
+            return
+        last_user = chat_log.last_user_time()
+        if last_user and local_now() - last_user < CONSOLIDATE_AFTER_IDLE:
+            return  # mid-conversation
+        last = _parse(self.memory_review.get("at"))
+        if last and local_now() - last < MEMORY_REVIEW_EVERY:
+            return
+        summary = await memory_review.review(agent)
+        if summary.startswith("skipped"):
+            print(f"[memory review] {summary}")
+            return
+        self.memory_review = {"at": local_now().isoformat(timespec="minutes"), "summary": summary}
+        self._save()
+
     @staticmethod
     def _days_to_consolidate(last: str | None, today: date) -> list[date]:
         """The days since the last pass, oldest first, that one included (its
@@ -670,6 +696,7 @@ class Heartbeat:
             "quiet_hours": quiet_label(),
             "next_followup": _iso(upcoming),
             "consolidated": self.consolidated,
+            "memory_review": self.memory_review,
             "routines": [
                 {
                     "name": routine.name,
