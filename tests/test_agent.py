@@ -226,6 +226,11 @@ def test_each_beat_is_told_what_the_last_one_did(make_agent, monkeypatch):
     asyncio.run(bot.heartbeat.beat(bot))
     second = bot.client.sent[1][-1]["content"]
     assert "Your last heartbeat" in second and "Nudged Claude to run the tests." in second
+    # Once per beat: the system prompt leaves it out while a beat runs...
+    assert "Nudged Claude" not in bot.client.sent[1][0]["content"]
+    # ...and a chat still gets it there.
+    asyncio.run(bot.chat("what have you been up to?"))
+    assert "Tests green; nothing to send." in bot.client.sent[2][0]["content"]
     # A restart remembers it too.
     assert heartbeat_module.Heartbeat().last_full_reply == "Tests green; nothing to send."
 

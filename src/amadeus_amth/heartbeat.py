@@ -39,6 +39,7 @@ restart neither forgets them nor sends this morning's brief twice.
 import asyncio
 import calendar
 import contextlib
+import contextvars
 import json
 import os
 from dataclasses import dataclass
@@ -130,6 +131,12 @@ BEAT_DIRECTIVE = (
     "4. Reply with your log line: what you did, and the next step you'd take. "
     "It is handed to your next heartbeat."
 )
+
+# Set while a beat or routine runs. Their prompt already opens with what the
+# last beat did (_context_lines), so the system prompt leaves it out rather
+# than sending the same note twice. A context variable, not a flag on the
+# Heartbeat: a user's chat running alongside a beat still gets it.
+_unprompted = contextvars.ContextVar("unprompted", default=False)
 
 TRIAGE_FORMAT = {
     "type": "object",
@@ -394,8 +401,9 @@ class Heartbeat:
 
     def prompt_section(self) -> str:
         """What the last full heartbeat did, for the system prompt: a chat
-        can then build on the agent's own background work."""
-        if not (self.last_full_reply and self.last_full_beat):
+        can then build on the agent's own background work. Empty during a
+        beat or routine, whose prompt carries it already."""
+        if _unprompted.get() or not (self.last_full_reply and self.last_full_beat):
             return ""
         return f"Your last heartbeat ({self.last_full_beat:%a %H:%M}), working on your own, did: {self.last_full_reply}"
 
@@ -521,6 +529,7 @@ class Heartbeat:
         itself as a message (routines)."""
         sent = []
         token = outreach.collecting.set(sent)
+        unprompted = _unprompted.set(True)
         try:
             # Always the full agent, whatever the panel's chat mode: a beat
             # needs memory, messaging and its own pacing tools. No memory
@@ -533,6 +542,7 @@ class Heartbeat:
                 else:
                     await asyncio.to_thread(outreach.post, reply, push=True)
         finally:
+            _unprompted.reset(unprompted)
             outreach.collecting.reset(token)
         await agent.remember_sent(sent)
         return reply
