@@ -23,7 +23,7 @@ wander off doing things while the user is away.
 import asyncio
 from datetime import date
 
-from .. import feedback as feedback_log
+from .. import deadlines, feedback as feedback_log
 from ..structured import parse_json
 from . import core_memory
 
@@ -55,7 +55,11 @@ CONSOLIDATE_PROMPT = (
     '- "facts": new durable facts for long-term memory, each one '
     "self-contained sentence that makes sense on its own, dated if "
     "time-bound. Only things worth knowing weeks from now; an empty list is "
-    "fine.\n\n"
+    "fine.\n"
+    '- "deadlines" (optional): future deadlines and dated events in the '
+    'conversation or core memory, each {{"what", "due"}}, with "due" as '
+    '"YYYY-MM-DD HH:MM", or "YYYY-MM-DD" when no time was given. A check-in '
+    "is booked the day before each. Leave out anything past or uncertain.\n\n"
     "If FEEDBACK is included, it is the user rating your replies. Turn any "
     "lasting lesson in it (length, tone, format, what they found useful) into "
     "a line under a 'How they like replies' heading in core memory, merged "
@@ -67,6 +71,14 @@ CONSOLIDATE_FORMAT = {
     "properties": {
         "core_memory": {"type": "string"},
         "facts": {"type": "array", "items": {"type": "string"}},
+        "deadlines": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"what": {"type": "string"}, "due": {"type": "string"}},
+                "required": ["what", "due"],
+            },
+        },
     },
     "required": ["core_memory", "facts"],
 }
@@ -158,12 +170,15 @@ async def consolidate(agent, turns: list[dict], feedback: list[dict] | None = No
         else:
             added += 1
 
+    booked = await asyncio.to_thread(deadlines.book, result.get("deadlines"))
+
     summary = (
         f"{len(turns)} turns read"
         + (f", {len(feedback)} ratings" if feedback else "")
         + "; core memory "
         f"{'rewritten' if new_core and new_core != current else 'unchanged'}; "
         f"{added} memories added, {updated} updated"
+        + (f"; {booked} deadline check-in{'s' if booked != 1 else ''} booked" if booked else "")
     )
     print(f"[sleep-time] {summary}")
     return summary

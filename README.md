@@ -27,6 +27,8 @@ src/amadeus_amth/
   clock.py                the user's clock: timezone, quiet hours
   persona.py              the persona files, and the name IDENTITY.md gives
   followups.py            scheduled tasks (one-off or repeating) the agent books
+  deadlines.py            check-ins booked a day before the deadlines that
+                          consolidation reads about
   approvals.py            risky terminal commands waiting for the user's OK
   feedback.py             👍 / 👎 on replies
   deepthink.py            DeepThink: parallel drafts, a judge, a retry
@@ -296,7 +298,12 @@ Four layers:
   `CONSOLIDATE_AFTER_IDLE_MINUTES` (default 20), one structured model call
   re-reads the conversation since the last pass, and any 👍 / 👎 given on
   replies, rewrites core memory (lessons from ratings go under "How they
-  like replies"), and files new durable facts in long-term memory.
+  like replies"), files new durable facts in long-term memory, and books a
+  check-in 24 hours before each future deadline it reads about (a date with
+  no time counts as 23:59; the morning of it is the brief's). A check-in is
+  never booked twice, follows a deadline that moves, and is skipped when it
+  would be under an hour away or a task the agent booked is already due
+  within an hour of it.
 
 ## Skills
 

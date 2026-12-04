@@ -84,8 +84,9 @@ def _due(item: dict) -> datetime:
     return coerce(datetime.fromisoformat(item["due"]))
 
 
-def add(what: str, due: str | datetime, every: int | None = None) -> dict:
-    """Book a task for `due`; with `every` (minutes) it repeats until cancelled."""
+def add(what: str, due: str | datetime, every: int | None = None, deadline: dict | None = None) -> dict:
+    """Book a task for `due`; with `every` (minutes) it repeats until cancelled.
+    `deadline` marks a check-in deadlines.py booked: {"name", "due"}."""
     what = what.strip()
     if not what:
         raise ValueError("say what to do.")
@@ -100,6 +101,8 @@ def add(what: str, due: str | datetime, every: int | None = None) -> dict:
         "last": "",
         "outcome": "",
     }
+    if deadline:
+        item["deadline"] = deadline
     with _lock:
         items = _load()
         items.append(item)
